@@ -460,9 +460,11 @@ if __name__ == "__main__":
     print("skill buy OK")
 
 
-def test_an_unhinted_awakening_gold_that_evolves_is_offered_at_full_price():
+def test_an_unhinted_awakening_gold_that_evolves_is_offered_at_full_price(monkeypatch):
     """Taiki's Changing Gears (201051) is her awakening-3 gold and the base of an evolution, but no
     hint ever lists it, so it never reached the menu. It is offered at full price, white bundled."""
+    import career_bot.core.skills as skills
+    monkeypatch.setattr(skills, "NO_AWAKENING_GOLDS", False)   # off by default since 2026-12-10
     sb = _sb()
     sb.evolved_by_condition = {77: 201051}
     sb.evolved_awakening = {201051: {101001: 3}}

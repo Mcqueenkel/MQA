@@ -171,7 +171,9 @@ def test_owned_evolved_skill_counts_as_its_base_gold():
     assert item["preflight_error"] == "already_owned_tier"
 
 
-def test_base_gold_is_still_offered_without_the_evolved_skill():
+def test_base_gold_is_still_offered_without_the_evolved_skill(monkeypatch):
+    from career_bot.core import skills
+    monkeypatch.setattr(skills, "NO_AWAKENING_GOLDS", False)   # off by default since 2026-12-10
     sb = _buyer({str(EVOLVED): {"base_skill_id": GOLD}})
     assert [c["skill_id"] for c in sb._candidates(_chara([WHITE]), {})] == [GOLD]
 

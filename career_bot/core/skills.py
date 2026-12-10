@@ -25,9 +25,10 @@ DISTANCE_TAGS_ALL = frozenset(DISTANCE_TAG_KEYS.values())
 # "that increases speed", up to a cap: card id -> that cap. Only Mejiro Ramonu SSR has it
 # (+4% each, up to 5), so its decks buy speed skills during the run until the cap is owned.
 SPEED_SKILL_CARDS = {30134: 5}
-# SWEEPY_NO_AWAKENING_GOLDS=1: never buy the trainee's own awakening golds (the bases of its evolved
-# skills, e.g. Oguri Cap (Alt)'s Gourmand / Innate Experience), by hint or at full price.
-NO_AWAKENING_GOLDS = os.environ.get("SWEEPY_NO_AWAKENING_GOLDS") == "1"
+# Never buy the trainee's own awakening golds (the bases of its evolved skills, e.g. Oguri Cap (Alt)'s
+# Gourmand / Innate Experience), by hint or at full price: user's call 2026-12-10.
+# SWEEPY_NO_AWAKENING_GOLDS=0 buys them again.
+NO_AWAKENING_GOLDS = os.environ.get("SWEEPY_NO_AWAKENING_GOLDS") != "0"
 SPEED_ICON = 2001          # icon_id // 10 of the speed skills (fallback when speed_up is missing)
 
 MARK_WHITE_CIRCLE = "○"
@@ -380,7 +381,7 @@ class SkillBuyer:
         return out + self._awakening_candidates(chara, golds - {c["skill_id"] for c in out}, preset)
 
     def _banned_golds(self, chara):
-        """The trainee's awakening golds when SWEEPY_NO_AWAKENING_GOLDS=1, else nothing."""
+        """The trainee's awakening golds unless SWEEPY_NO_AWAKENING_GOLDS=0, else nothing."""
         if not NO_AWAKENING_GOLDS:
             return set()
         card = int((chara or {}).get("card_id") or 0)
