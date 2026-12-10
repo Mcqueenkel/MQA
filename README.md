@@ -14,6 +14,7 @@ Supported scenarios, as numbered in MQA's startup menu (the `--scenario` name is
 2. Unity/Aoharu (`unity`)
 3. URA Finale (`ura`)
 4. Grand Live/Grand Concert (`grand`)
+5. Grandmasters (`gm`)
 
 ## Setup on Windows (normal)
 
