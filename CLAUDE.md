@@ -16,6 +16,7 @@ python main.py
 python main.py 8080              # different port
 python main.py --account NAME    # label the account for logs/notifications
 python main.py --scenario grand  # lock this process to a scenario (mant/unity/ura/grand/gm)
+python main.py --no-game         # no game/Frida: start from ~/.mqa/auth_config.json (the first start captures once and saves it); sets UMA_CARRY_IDENTITY=1
 python main.py --reauth          # backward-compatible no-op; every startup captures fresh auth (unless UMA_CARRY_IDENTITY=1 starts from the identity file)
 python discord_remote.py         # optional Discord slash-command remote for a running MQA (config: uma_runtime/discord_remote.json)
 python mqa_cli.py status         # command-line driver for a running MQA (account, start, stop, pause, resume, log, history, watch, login; --json)

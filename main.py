@@ -3583,12 +3583,20 @@ def startup_auth_ready():
         cfg = load_auth_config()
         missing = missing_carried_fields(cfg) if os.name != 'nt' else []
         if has_fresh_auth_config(cfg) and not missing:
+            from uma_api.client import store_app_version, newer_app_version
+            app_ver = newer_app_version(str(cfg.get("app_ver") or ""), store_app_version())
+            if app_ver != cfg.get("app_ver"):
+                print(f"[auth] game updated: app_ver {cfg.get('app_ver')} -> {app_ver} (App Store); "
+                      f"res_ver follows from the server's 214 on login", flush=True)
+                cfg["app_ver"] = app_ver
             pending_game_auth_config = cfg
             print(f"[auth] using the carried identity (viewer_id {cfg.get('viewer_id')}, app_ver "
                   f"{cfg.get('app_ver')}, res_ver {cfg.get('res_ver')}) -- no capture, no game launch", flush=True)
             return True
         print("[auth] UMA_CARRY_IDENTITY is set but the identity file is missing or incomplete"
-              + (f" (lacks {', '.join(missing)})" if missing else ""), flush=True)
+              + (f" (lacks {', '.join(missing)})" if missing else "")
+              + (": capturing from the game once; the login saves it for the next start" if os.name == 'nt' else ""),
+              flush=True)
     return refresh_auth_before_serving()
 
 
@@ -3637,7 +3645,7 @@ def stop_runs_for_exit(timeout_sec=30):
 
 
 def parse_cli_args(argv):
-    # Usage: python main.py [PORT] [--account NAME]
+    # Usage: python main.py [PORT] [--account NAME] [--scenario NAME] [--no-game]
     # Each account runs as its own process on its own port. --account NAME is a
     # display label (Discord notifications / multi-instance bookkeeping) -- auth is
     # always captured fresh at startup and never saved to disk. --reauth is
@@ -3675,6 +3683,10 @@ if __name__ == "__main__":
     import uvicorn
 
     port, account, reauth, cli_scenario = parse_cli_args(sys.argv[1:])
+    if "--no-game" in sys.argv[1:]:
+        # Start from the identity file (~/.mqa/auth_config.json) without the game or Frida. With no file
+        # yet, this one start still captures from the game, and its login writes the file for the next.
+        os.environ["UMA_CARRY_IDENTITY"] = "1"
     if account:
         os.environ["SWEEPY_ACCOUNT"] = account
 

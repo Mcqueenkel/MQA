@@ -62,7 +62,15 @@ PowerShell, `cd MQA`, `python main.py`.
 
 ```powershell
 python main.py 8080        # another port (then open http://127.0.0.1:8080)
+python main.py --no-game   # start without opening the game (see below)
 ```
+
+**Without the game (`--no-game`):** the first `--no-game` start still opens the game once; when you
+log in, MQA saves the login to `%USERPROFILE%\.mqa\` (`auth_config.json` and
+`steam_refresh_token`). Every later `--no-game` start skips the game and Frida and logs in by itself,
+and it reads the game version from the App Store, so a game update needs no game run. That folder
+lets anyone sign in as your account: never share or sync it. To start over (another in-game account,
+or a 1055 error), delete it and run `--no-game` once with the game again.
 
 Optional command-line driver, in a 2nd PowerShell window while MQA runs (no browser needed):
 

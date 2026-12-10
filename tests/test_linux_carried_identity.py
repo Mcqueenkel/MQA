@@ -37,6 +37,15 @@ HOST = {"udid": UDID, "device_id": "h" * 40, "device_name": "HOST (PC)", "graphi
 CAPTURE = {k: v for k, v in IDENTITY.items() if k not in C.CARRIED_FIELDS or k in ("app_ver", "res_ver")}
 
 
+import pytest
+
+
+@pytest.fixture(autouse=True)
+def _no_store_lookup(monkeypatch):
+    """The startup gate asks the App Store for the game version: never from a test."""
+    monkeypatch.setattr(C, "store_app_version", lambda timeout=5: "")
+
+
 @contextmanager
 def env(**values):
     clean = {k: v for k, v in os.environ.items() if k not in ENV}

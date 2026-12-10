@@ -348,6 +348,31 @@ def auth_config_path():
     return path
 
 
+STORE_LOOKUP_URL = "https://itunes.apple.com/lookup?id=6480433538"
+
+
+def store_app_version(timeout=5):
+    """The game's current version from its App Store listing ("" when unreachable or odd): the Steam
+    build ships the same number (1.36.0 on both, 2026-12-10), so a no-game start can follow an
+    update without the game running to report it."""
+    import urllib.request
+    try:
+        with urllib.request.urlopen(STORE_LOOKUP_URL, timeout=timeout) as r:
+            entry = json.loads(r.read(65536))["results"][0]
+        ver = str(entry.get("version") or "")
+        ok = entry.get("bundleId") == "com.cygames.umamusume" and re.fullmatch(r"\d+(\.\d+)+", ver)
+        return ver if ok else ""
+    except Exception:
+        return ""
+
+
+def newer_app_version(have, store):
+    """store when it is a later version than have (never moves back), else have."""
+    def key(v):
+        return tuple(int(p) for p in v.split(".")) if re.fullmatch(r"\d+(\.\d+)+", v or "") else ()
+    return store if key(store) > key(have) else have
+
+
 def missing_carried_fields(cfg):
     return [k for k in CARRIED_FIELDS if not str(cfg.get(k) or "").strip()]
 
