@@ -66,6 +66,7 @@ _FILES = {
     "factor_map.json": ({}, _is_obj_map),
     "event_outcomes.json": ({}, _is_obj_map),
     "career_goals.json": ({}, _is_obj_map),
+    "evolved_skills.json": ({}, _is_obj_map),
 }
 
 
@@ -132,6 +133,13 @@ class DataStore:
 
     def career_goals(self):
         return self._get("career_goals.json")
+
+    def evolved_skills(self):
+        """evolved skill id -> {card_id, rank, base_skill_id, name, effect, conditions}; {} until
+        data is regenerated from a master.mdb that has the evolved-skill tables."""
+        if not (self.data_dir / "evolved_skills.json").exists():
+            return {}       # normal before the game update; no missing-file warning
+        return self._get("evolved_skills.json")
 
     def career_goals_for(self, chara_id):
         """The goal list for a base chara_id (int or str), or [] if none/unknown.

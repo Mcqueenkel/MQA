@@ -18,7 +18,7 @@ Environment=PYTHONUNBUFFERED=1
 # career_history.json); no decision reads the local clock. Unset = this box's zone. To match the
 # Windows PC's logs, uncomment and set its zone (list: timedatectl list-timezones).
 #Environment=TZ=Europe/London
-# Scenario lock for this process: mant | unity | ura | grand.
+# Scenario lock for this process: mant | unity | ura | grand | gm.
 # The web UI binds 127.0.0.1 only (hardcoded in main.py; SWEEPY_PORT changes the port, never the
 # address). Reach it with ssh -L, never a port-forward or a 0.0.0.0 proxy.
 ExecStart=%h/mqa/.venv/bin/python main.py --scenario mant

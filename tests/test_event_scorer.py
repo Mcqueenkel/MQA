@@ -31,6 +31,21 @@ def _event(story_id, selects):
             "event_contents_info": {"choice_array": [{"select_index": s} for s in selects]}}
 
 
+def _live_event(story_id, n):
+    """The shape the server really sends: select_index 1 on every option, numbered 1..n."""
+    return {"story_id": str(story_id), "event_contents_info": {"choice_array": [
+        {"select_index": 1, "gain_select_id_index": g} for g in range(1, n + 1)]}}
+
+
+def test_options_are_told_apart_by_their_number_not_select_index():
+    # Until 2026-12-02 every option read slot "1" (its select_index), so option 2 never won.
+    learned = {"123": {"1": {"n": 3, "avg": {"speed": 5}}, "2": {"n": 3, "avg": {"speed": 40}}}}
+    assert _em(learned).choose(_live_event("123", 2)) == 1
+    # Curated good/bad labels are option numbers too ("Get Well Soon!": 1 bad, 2 good).
+    assert _em({}, outcomes={"501004713": {"outcomes": {"1": "bad", "2": "good"}}}).choose(
+        _live_event("501004713", 2)) == 1
+
+
 def test_learned_scorer_beats_blind_fallback():
     # option 0 (select 1) observed +30 speed vs option 1 (select 2) +10 -> pick 0, NOT blind 1.
     learned = {"123": {"1": {"n": 3, "avg": {"speed": 30}}, "2": {"n": 3, "avg": {"speed": 10}}}}

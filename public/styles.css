@@ -397,6 +397,9 @@ body.dashboard-mode .turn-delay-control {
   text-align: center;
   transition: all 0.2s;
 }
+.turn-delay-input:disabled {
+  color: #666;   /* NO CD: saved minutes shown, not in use */
+}
 .turn-delay-input:focus {
   border-color: var(--accent-primary);
   background: #0a000a;

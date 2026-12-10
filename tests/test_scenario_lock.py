@@ -15,6 +15,9 @@ def test_cli_scenario_parsing():
     assert main.parse_cli_args(["--scenario", "mant"])[3] == 4
     assert main.parse_cli_args(["-s", "ura"])[3] == 1
     assert main.parse_cli_args(["--scenario", "2"])[3] == 2
+    for tok in ("gm", "grandmasters", "venus", "5"):
+        assert main.parse_cli_args(["--scenario", tok])[3] == 5, tok
+    assert main.parse_cli_args(["--scenario", "grand"])[3] == 3   # "grand" stays Grand Live
     assert main.parse_cli_args(["1616"])[3] is None            # no flag -> unset (prompt handles it)
     assert main.parse_cli_args(["--scenario", "bogus"])[3] is None
     # scenario flag does not eat the port / account
@@ -28,6 +31,7 @@ def test_lock_precedence():
     assert main.lock_scenario_at_startup(2) == 2
     assert main.lock_scenario_at_startup(4) == 4
     assert main.lock_scenario_at_startup(1) == 1
+    assert main.lock_scenario_at_startup(5) == 5
     assert main.lock_scenario_at_startup(99) == 4              # unknown -> MANT default
 
 
@@ -50,7 +54,9 @@ def test_startup_prompt_offers_all_three_scenarios():
     # the interactive prompt maps: 1/mant -> 4, 2/unity -> 2, 3/ura -> 1, empty/garbage -> MANT
     import io
     for typed, want in (("1", 4), ("mant", 4), ("2", 2), ("unity", 2),
-                        ("3", 1), ("ura", 1), ("", 4), ("banana", 4)):
+                        ("3", 1), ("ura", 1), ("", 4), ("banana", 4),
+                        ("4", 3), ("grand", 3),
+                        ("5", 5), ("gm", 5), ("grandmasters", 5), ("venus", 5)):
         real = sys.stdin
         sys.stdin = io.StringIO(typed + "\n")
         try:

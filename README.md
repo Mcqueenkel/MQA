@@ -3,7 +3,8 @@
 MQA is a Windows automation bot for the career modes in **Umamusume: Pretty Derby**. It serves a local
 FastAPI web UI, captures the active game's authentication with Frida, calls the live game API, and
 drives career decisions through scenario-specific strategies. Windows is its home; an optional Linux
-mode (an always-on home Linux machine, no screen needed) is described in [LINUX.md](LINUX.md).
+mode (an always-on Linux machine at home or a VPS, no screen needed) is set up step by step in
+[Setup on Linux / a VPS](#setup-on-linux--a-vps-optional) and described in full in [LINUX.md](LINUX.md).
 
 Supported scenarios, as numbered in MQA's startup menu (the `--scenario` name is in brackets):
 
@@ -92,105 +93,227 @@ python -m pip install -r requirements.txt
 npm.cmd install
 ```
 
-## Setup on Linux (optional)
+## Setup on Linux / a VPS (optional)
 
-Only for when the laptop can't stay on. **Stay on Windows if you can.** The full guide, with
-troubleshooting, is [LINUX.md](LINUX.md). The rules:
+Only for when the laptop can't stay on. **Stay on Windows if you can.** [LINUX.md](LINUX.md) is the
+full reference and has the error-code table. Every command below runs **on the PC, in PowerShell, in
+the MQA folder**: `ssh mqa-box "..."` runs the quoted part on the VPS.
 
-- A Linux machine on your **home network**: never a rented cloud server (VPS) or a VPN.
-- **Never** run the game (on any device with this Steam account) or Windows MQA while Linux MQA runs.
-- One in-game account at a time, and never expose port 1616 or ssh to the internet.
+**Rules**
 
-Below, `you@mqa-box` means your Linux username @ the machine's IP address (run `hostname -I` on it,
-e.g. `you@192.168.1.50`).
+- **Never** run the game (on any device with this Steam account) or Windows MQA while the VPS MQA
+  runs. Stop the VPS first (section E). An error 391 means this rule was broken.
+- One in-game account at a time.
+- Never open port 1616 to the internet. Reach the web UI only through the ssh tunnel (section D).
 
-**1. Prepare the Linux machine** (in a terminal on the machine itself; Ubuntu 24.04 or Debian 12, a
-normal user with sudo):
+### A. PC shortcut (once per PC)
 
-```bash
-sudo apt-get update && sudo apt-get install -y git openssh-server
-git clone https://github.com/Mcqueenkel/lmao-repo.git ~/mqa
-bash ~/mqa/scripts/linux_setup.sh
-sudo loginctl enable-linger "$USER"
-mkdir -p ~/.config/systemd/user
-cp ~/mqa/deploy/mqa.service ~/mqa/deploy/mqa-discord.service ~/.config/systemd/user/
-[ -f ~/.config/mqa/mqa.env ] || cp ~/mqa/deploy/mqa.env.example ~/.config/mqa/mqa.env
-nano ~/.config/systemd/user/mqa.service
-systemctl --user daemon-reload
-```
-
-The repository is private: when `git clone` asks for a password, paste a GitHub **personal access
-token** (GitHub → Settings → Developer settings → Personal access tokens; read access to this repo's
-contents is enough), not your GitHub password.
-
-In `nano`, the `ExecStart=` line ends in `--scenario mant`: change `mant` to `unity`, `ura` or `grand`
-if needed (save: Ctrl+O, Enter; quit: Ctrl+X). The copied `~/.config/mqa/mqa.env` already has
-`UMA_CARRY_IDENTITY=1`; leave it exactly `1`. **Don't start MQA yet.**
-
-**2. Export your login on Windows, once** (with the in-game account you want on Linux active):
+`mqa-box` is a shortcut for the VPS's address, port and user, so you never type them. You need an
+SSH key: if `$HOME\.ssh\id_ed25519.pub` doesn't exist, make one with `ssh-keygen -t ed25519` (press
+Enter at every question). Then add the shortcut with your VPS's IP and SSH port:
 
 ```powershell
-cd MQA
-$env:UMA_AUTH_CONFIG = "$HOME\.mqa\auth_config.json"
-python main.py
+Add-Content "$HOME\.ssh\config" "`nHost mqa-box`n    HostName <VPS IP>`n    Port <SSH port>`n    User mqa"
 ```
 
-Log in at http://127.0.0.1:1616 as usual. When the console prints `[identity] saved to ...`, press
-Ctrl+C, check the game is closed, and close this PowerShell window. (Never set `UMA_AUTH_CONFIG`
-permanently, e.g. with `setx`.)
+`ssh root@mqa-box` uses the same shortcut as `root`.
 
-**3. Copy two files to Linux.** On the PC (new PowerShell window). The first time, ssh asks you to
-type `yes` and then your Linux password:
+### B. Install on a fresh VPS (once; again only after a VPS rebuild)
+
+Ubuntu 24.04 or newer, or Debian 12, x86-64, with root. (Ubuntu 22.04 needs a newer Node first: see
+LINUX.md section 1.)
+
+1. **Let your key in as root.** ssh first asks you to type `yes` for the new host, then the root
+   password, once. Paste it with right-click; nothing shows while you type. It must print
+   `KEY-ADDED`; after that no password is needed.
+
+   ```powershell
+   $k = Get-Content "$HOME\.ssh\id_ed25519.pub"
+   ssh root@mqa-box "mkdir -p ~/.ssh && chmod 700 ~/.ssh && echo '$k' >> ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys && echo KEY-ADDED"
+   ```
+
+2. **System packages and the `mqa` user.** It gets no password and no sudo, your key logs in as it,
+   and its services start at boot:
+
+   ```powershell
+   ssh root@mqa-box "apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y git ca-certificates python3 python3-venv nodejs npm && adduser --disabled-password --gecos '' mqa && install -d -m 700 -o mqa -g mqa /home/mqa/.ssh && install -m 600 -o mqa -g mqa ~/.ssh/authorized_keys /home/mqa/.ssh/ && loginctl enable-linger mqa"
+   ```
+
+3. **Send the code and install MQA** (Python venv + steam-user; a few minutes). `git push` sends only
+   **committed** code, never uncommitted edits. It must end with `linux_setup: done`. If it stops with
+   a `sudo` error, a package is missing: run step 2 again (ignore `user 'mqa' already exists`), then
+   the last line again.
+
+   ```powershell
+   ssh mqa-box "git init -b main ~/mqa"
+   git push mqa-box:mqa main:pc
+   ssh mqa-box "cd ~/mqa && git merge --ff-only pc && bash scripts/linux_setup.sh"
+   ```
+
+4. **Copy the timing seed**, before MQA's first start (otherwise the account's play rhythm changes):
+
+   ```powershell
+   scp career_bot\.timing_dna mqa-box:mqa/career_bot/
+   ssh mqa-box "chmod 600 ~/mqa/career_bot/.timing_dna"
+   ```
+
+5. **Install the services.** In the second line, put your scenario (`mant`, `unity`, `ura` or
+   `grand`) and time zone (only changes log timestamps). It prints the two lines it set. Run the
+   second line again any time to switch scenario (with MQA stopped). **Don't start MQA yet.**
+
+   ```powershell
+   ssh mqa-box "mkdir -p ~/.config/systemd/user && cp ~/mqa/deploy/mqa.service ~/mqa/deploy/mqa-discord.service ~/.config/systemd/user/ && ([ -f ~/.config/mqa/mqa.env ] || install -m 600 ~/mqa/deploy/mqa.env.example ~/.config/mqa/mqa.env)"
+   ssh mqa-box "sed -i -e 's/--scenario [a-z]*/--scenario mant/' -e 's|^#*Environment=TZ=.*|Environment=TZ=Asia/Jakarta|' ~/.config/systemd/user/mqa.service && systemctl --user daemon-reload && grep -E '^(ExecStart|Environment=TZ)' ~/.config/systemd/user/mqa.service"
+   ```
+
+### C. Move your login to the VPS (first time, and after every game update or in-game account switch)
+
+1. **Stop the VPS MQA** if it runs: `ssh mqa-box "systemctl --user stop mqa"`.
+2. **Pick the account.** In the game, make the in-game account you want on the VPS the active one,
+   then close the game.
+3. **Export it.** In a new PowerShell window in the MQA folder (the setting lives only in this window):
+
+   ```powershell
+   $env:UMA_AUTH_CONFIG = "$HOME\.mqa\auth_config.json"
+   python main.py
+   ```
+
+   MQA opens the game and captures auth as usual. Log in at http://127.0.0.1:1616 and wait for
+   `[identity] saved to C:\Users\...\.mqa\auth_config.json` in the console.
+
+   *Optional, first time only: the AI brain* (without it the VPS learns from scratch). While this MQA
+   still runs, in a **second** window, with any one-off passphrase without spaces:
+
+   ```powershell
+   curl.exe -fsS -X POST -F "password=<passphrase>" http://127.0.0.1:1616/api/ai/export -o "$HOME\ai-brain.aibrain"
+   scp "$HOME\ai-brain.aibrain" mqa-box:
+   Remove-Item "$HOME\ai-brain.aibrain"
+   ```
+
+   Then press **Ctrl+C** in the first window, check that the game is closed, and **close that
+   window**. Never set `UMA_AUTH_CONFIG` for good (`setx`): every Windows login would rewrite the file.
+4. **Copy it, then delete the PC copy.** The file signs game requests as your account: treat it like
+   a password.
+
+   ```powershell
+   scp "$HOME\.mqa\auth_config.json" mqa-box:.mqa/
+   ssh mqa-box "chmod 600 ~/.mqa/auth_config.json"
+   Remove-Item "$HOME\.mqa\auth_config.json"
+   ```
+
+5. *Optional, first time only: your other saved state.* Discord webhook and remote, event choices and
+   learned outcomes, career history, and your current presets. scp prints an error for any file you
+   don't have and copies the rest. Afterwards this state drifts apart on the two machines: the one
+   that ran last is newest.
+
+   ```powershell
+   ssh mqa-box "mkdir -p ~/mqa/uma_runtime && chmod 700 ~/mqa/uma_runtime"
+   scp uma_runtime\discord.json uma_runtime\discord_remote.json uma_runtime\event_overrides.json uma_runtime\event_choice_outcomes.json uma_runtime\events_seen.json uma_runtime\career_history.json mqa-box:mqa/uma_runtime/
+   ssh mqa-box "chmod 600 ~/mqa/uma_runtime/*.json"
+   scp -r data\presets mqa-box:mqa/data/
+   ```
+
+### D. Start, log in, use
 
 ```powershell
-cd MQA
-ssh you@mqa-box "mkdir -m 700 mqa-in"
-scp "$HOME\.mqa\auth_config.json" career_bot\.timing_dna you@mqa-box:mqa-in/
+ssh mqa-box "systemctl --user enable --now mqa"
+ssh mqa-box "journalctl --user -u mqa -n 20 --no-pager"
 ```
 
-Then on the Linux machine:
-
-```bash
-install -m 600 ~/mqa-in/auth_config.json -t ~/.mqa/
-install -m 600 ~/mqa-in/.timing_dna -t ~/mqa/career_bot/
-rm -r ~/mqa-in
-```
-
-Back on the PC, delete the Windows copy: `Remove-Item "$HOME\.mqa\auth_config.json"`. The identity
-file can sign game requests as your account: treat it like a password.
-
-**4. Start it.** On the Linux machine:
-
-```bash
-systemctl --user enable --now mqa
-journalctl --user -u mqa -f        # watch the log; Ctrl+C only stops watching
-```
-
-On the PC (PowerShell), open a tunnel to the web UI. It prints nothing; that's normal, keep it open:
+A good start shows `[auth] using the carried identity ...` and `Access the Web UI at:
+http://127.0.0.1:1616`. If you exported the AI brain (C3), import it now with the same passphrase;
+the reply must contain `"imported":true`:
 
 ```powershell
-ssh -N -L 1616:127.0.0.1:1616 you@mqa-box
+ssh mqa-box "curl -fsS -F file=@ai-brain.aibrain -F password=<passphrase> http://127.0.0.1:1616/api/ai/import && rm ai-brain.aibrain"
 ```
 
-Browse to **http://127.0.0.1:1616**, log in with your Steam username and password (and Steam Guard
-code if asked), pick the team and start. You can then close the tunnel and the laptop.
+**Open the web UI.** Keep this window open; it prints nothing, which is normal:
 
-- **Stop:** `systemctl --user stop mqa`.
-- **After a restart or reboot** MQA comes up logged out: open the tunnel and log in again (Discord
-  can't). A career in progress resumes; a new one needs the team picked again.
-- **After a game update or an in-game account switch:** `systemctl --user stop mqa` on Linux. After a
-  game update, open the game on Windows to the title screen, let it finish downloading, and close it.
-  Redo steps 2-3, then `systemctl --user start mqa` and log in again.
-- **Updating MQA on Linux:**
+```powershell
+ssh -N -L 1616:127.0.0.1:1616 mqa-box
+```
 
-  ```bash
-  systemctl --user stop mqa
-  git -C ~/mqa pull --ff-only
-  bash ~/mqa/scripts/linux_setup.sh
-  systemctl --user daemon-reload && systemctl --user start mqa
-  ```
+Browse to **http://127.0.0.1:1616**, log in with your Steam username and password (plus the STEAM
+GUARD CODE if asked), pick trainee, deck, friend and parents, and start. Then you can close the
+tunnel and the laptop; the run carries on. If the tunnel says `Address already in use`, Windows MQA
+is running: stop it (rule 1).
 
-  If `deploy/mqa.service` changed, see [LINUX.md](LINUX.md) section 6.
+| What | Command |
+|---|---|
+| Is it running? | `ssh mqa-box "systemctl --user status mqa --no-pager"` |
+| Follow the log (Ctrl+C only stops watching) | `ssh mqa-box "journalctl --user -u mqa -f"` |
+| Last hour of log | `ssh mqa-box "journalctl --user -u mqa --since '1 hour ago' --no-pager"` |
+| Stop (a career resumes later) | `ssh mqa-box "systemctl --user stop mqa"` |
+| Restart (logs itself back in) | `ssh mqa-box "systemctl --user restart mqa"` |
+| Get the last career's decision log | `scp mqa-box:mqa/uma_runtime/bot_logs/latest_career_log.json .` |
+| It crashed 4 times in 15 min and stays failed | read the log, fix the cause, then `ssh mqa-box "systemctl --user reset-failed mqa && systemctl --user start mqa"` |
+
+- **Your first login saves the Steam login** (`~/.mqa/steam_refresh_token`, not your password).
+  After any restart or reboot MQA logs itself back in with it, no password or Guard code; the log
+  shows `[auth] auto-login with the saved Steam login: ok`. A run started with runs = 0 (forever)
+  starts again by itself (`[auth] auto-start of preset 'fan' ...: ok`), saved in
+  `uma_runtime/autostart_run.json`. Pressing Stop, or the loop giving up on an error, forgets it:
+  then start again through the tunnel. NO CD and CAREER (MIN) are kept too
+  (`uma_runtime/turn_delay.json`).
+- If the log says `auto-login ... FAILED` (Steam revoked it, or months went by), log in once through
+  the tunnel with password and Guard code: that saves a new one.
+
+### E. Going back to Windows
+
+```powershell
+ssh mqa-box "systemctl --user disable --now mqa"
+ssh mqa-box "systemctl --user is-active mqa"
+```
+
+The second line must **not** print `active`. Then use Windows MQA as usual. To come back: close
+Windows MQA and the game, redo section C if you switched in-game accounts or the game updated in the
+meantime, then section D.
+
+### F. After a game update
+
+1. `ssh mqa-box "systemctl --user stop mqa"`.
+2. On Windows, open the game to the title screen, let it finish downloading, and close it.
+3. Section C (export and copy `auth_config.json`), then section D.
+
+### G. Update MQA on the VPS (after committing on the PC)
+
+```powershell
+ssh mqa-box "systemctl --user stop mqa"
+git push mqa-box:mqa main:pc
+ssh mqa-box "cd ~/mqa && git merge --ff-only pc && bash scripts/linux_setup.sh && diff deploy/mqa.service ~/.config/systemd/user/mqa.service"
+```
+
+The diff shows the lines you set in B5 (time zone, scenario). If it shows anything else, the service
+file changed: redo B5, which copies the new file and sets those lines again. Then start it and log in
+again (D):
+
+```powershell
+ssh mqa-box "systemctl --user daemon-reload && systemctl --user start mqa"
+```
+
+If the merge refuses because files changed on the VPS, reset the generated data (your presets are
+kept) and run the merge line again:
+
+```powershell
+ssh mqa-box "git -C ~/mqa checkout -- ':(glob)data/*.json' public/assets/data/uma_race_data.json"
+```
+
+If it still refuses over `data/presets/...`, the VPS copy of a preset differs from the commit:
+`ssh mqa-box "git -C ~/mqa checkout -- data/presets"` resets the VPS presets to the committed ones;
+copy yours again afterwards (C5).
+
+### H. Lock down the VPS (recommended, once)
+
+Once `ssh mqa-box "echo ok"` and `ssh root@mqa-box "echo ok"` both work without a password, turn off
+password logins so only your key gets in. The last line must print `passwordauthentication no` and
+`permitrootlogin without-password`. If you ever lose the key, your VPS provider's web console still
+gets you in. Also change the root password, and never keep it in a file in the MQA folder or OneDrive.
+
+```powershell
+ssh root@mqa-box "printf 'PasswordAuthentication no\nKbdInteractiveAuthentication no\nPermitRootLogin prohibit-password\n' > /etc/ssh/sshd_config.d/00-mqa.conf && sshd -t && systemctl restart ssh"
+ssh root@mqa-box "sshd -T | grep -E '^(passwordauthentication|permitrootlogin)'"
+```
 
 ## Good to know
 

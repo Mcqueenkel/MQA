@@ -36,7 +36,7 @@ from discord import app_commands
 CONFIG_PATH = Path(__file__).resolve().parent / "uma_runtime" / "discord_remote.json"
 TEMPLATE = {"token": "", "owner_ids": [], "guild_id": 0, "mqa_url": "http://127.0.0.1:1616"}
 WATCH_EVERY_SEC = 20
-SCENARIOS = {1: "URA", 2: "Unity", 3: "Grand Live", 4: "MANT"}
+SCENARIOS = {1: "URA", 2: "Unity", 3: "Grand Live", 4: "MANT", 5: "Grandmasters"}
 # Off Windows the config this writes (the bot token) is owner-only, not umask-022 world-readable.
 if os.name != "nt":
     os.umask(0o077)

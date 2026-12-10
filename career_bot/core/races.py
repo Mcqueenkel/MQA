@@ -355,7 +355,14 @@ class RacePlanner:
 
     def _goals(self, chara):
         card_id = int((chara or {}).get("card_id") or 0)
-        return self.data_store.career_goals_for(card_id // 100) if card_id else []
+        goals = self.data_store.career_goals_for(card_id // 100) if card_id else []
+        # An alternative goal row counts only when the game picked it for this career (listed in
+        # route_race_id_array). Without the filter Fukukitaru ran Spring Stakes on turn 30 when her
+        # route held Mainichi Hai and failed the career (2026-12-09).
+        route = {int(r) for r in ((chara or {}).get("route_race_id_array") or [])}
+        if route:
+            goals = [g for g in goals if not g.get("route_race_id") or int(g["route_race_id"]) in route]
+        return goals
 
     # Stamina a trainee needs to FINISH a career-goal race, by the race's distance band. Calibrated to
     # the user's rule of thumb: a sprinter (all-sprint goals, e.g. Bakushin) is already covered by the
@@ -513,6 +520,11 @@ class RacePlanner:
                 best_program, best_score = program_id, score
         return best_program
 
+    # Two goals on one turn in career_goals.json, where file order picks the wrong one: {(chara_id,
+    # turn): program_id}. Daiwa Scarlet turn 34 lists Japanese Oaks then Tokyo Yushun; running the
+    # Oaks failed her goal at turn 34 (2 careers, 2026-12-07), so she runs the Derby (user).
+    GOAL_PICK = {(1009, 34): 166}
+
     def goal_program(self, state):
         """The trainee's scheduled career-goal race for THIS turn (from career_goals.json), when
         the game is offering it. Makes the per-trainee goal schedule the source of truth for entry
@@ -521,7 +533,11 @@ class RacePlanner:
         chara = data.get("chara_info") or {}
         turn = int(chara.get("turn") or 0)
         available = self.available_programs(state)
-        for g in self._goals(chara):
+        goals = self._goals(chara)
+        pick = self.GOAL_PICK.get((int(chara.get("card_id") or 0) // 100, turn))
+        if pick:   # the listed goal first, then the rest in file order
+            goals = sorted(goals, key=lambda g: int(g.get("program_id") or 0) != pick)
+        for g in goals:
             if g.get("kind") == "race" and int(g.get("turn") or 0) == turn:
                 # A GROUP goal (master race_type 4) is satisfied by ANY of its member races -- e.g.
                 # Copano Rickey's turn-69 goal is the four JBC Classic variants. Take whichever is on
@@ -535,6 +551,45 @@ class RacePlanner:
                             if min(self._apt_grades(chara, p)) >= floor]
                 return (runnable or offered)[0]
         return 0
+
+    def count_goal(self, state, own_turns=()):
+        """The first open, unmet "top N in K graded races" goal -> (goal, races still needed), else
+        (None, 0). A race counts if it ran after the previous goal (from_turn) and before the goal's
+        turn: the game judges the goal when that turn begins (Twin Turbo trained on 56 and failed).
+        The server's race_history gives the finishes; without one, MQA's own entries in the window
+        (own_turns) are counted as done so a missing field can't make it race every turn."""
+        data = state.get("data") or {}
+        chara = data.get("chara_info") or {}
+        turn = int(chara.get("turn") or 0)
+        history = data.get("race_history") or []
+        for g in self._goals(chara):
+            start, end = int(g.get("from_turn") or 0), int(g.get("turn") or 0)
+            if g.get("kind") != "grade_count" or not start < turn < end:
+                continue
+            if history:
+                done = sum(1 for h in history if start < int(h.get("turn") or 0) < end
+                           and 0 < self.race_grade(h.get("program_id")) <= int(g["grade"])
+                           and 0 < int(h.get("result_rank") or 99) <= int(g["place"]))
+            else:
+                done = sum(1 for t in own_turns if start < t < end)
+            if done < int(g["count"]):
+                return g, int(g["count"]) - done
+        return None, 0
+
+    def count_goal_program(self, state, goal):
+        """The offered race that counts for `goal` and suits the trainee best (aptitude, then grade),
+        or 0. Aptitude below B doesn't count: such a race rarely places."""
+        data = state.get("data") or {}
+        chara = data.get("chara_info") or {}
+        turn = int(chara.get("turn") or 0)
+        ok = [p for p in self.available_programs(state)
+              if (turn, p) not in self.rejected and 0 < self.race_grade(p) <= int(goal["grade"])
+              and min(self._apt_grades(chara, p)) >= self.FAN_RACE_MIN_GRADE]
+        return max(ok, key=lambda p: (sum(self._apt_grades(chara, p)), -self.race_grade(p))) if ok else 0
+
+    def race_grade(self, program_id):
+        """master race.grade (100 G1, 200 G2, 300 G3, 400 OP, 700 Pre-OP; 0 = unknown)."""
+        return int((self.program.get(int(program_id or 0)) or {}).get("grade") or 0)
 
     def goal_label(self, state, program_id):
         """Log label for a scheduled goal race, e.g. "goal: Fillies' Revue (Top 5)"; falls back to

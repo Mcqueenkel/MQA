@@ -49,13 +49,13 @@ def test_overflowing_energy_only_loses_the_energy_that_does_not_fit():
 
 
 def test_wit_over_stamina_focus():
-    # The user's rule (2026-10-30): Wit scores x1.3 for every uma; Stamina x0.7 once it covers what
+    # The user's rule (2026-10-30): Wit scores x1.15 for every uma (1.3 at first); Stamina x0.7 once it covers what
     # the goal races need, and full weight while it is still short (a stayer keeps its Stamina).
     class _Planner:
         stamina_need = staticmethod(lambda chara: 400)
     s = BaseTrainingStrategy.__new__(BaseTrainingStrategy)
     s.race_planner = _Planner()
-    assert s._stat_focus(4, {"stamina": 200}) == 1.3
+    assert s._stat_focus(4, {"stamina": 200}) == 1.15
     assert s._stat_focus(1, {"stamina": 450}) == 0.7
     assert s._stat_focus(1, {"stamina": 350}) == 1.0
     assert s._stat_focus(0, {"stamina": 450}) == 1.0
@@ -65,7 +65,7 @@ def test_wit_over_stamina_focus():
     # the deck-card term, which decides most Grand Live boards, carries the same focus
     g._rainbow_count = lambda c, ch: 2
     g._bondable_count = lambda c, ch: 0
-    for cid, want in ((106, 2 * 1.5 * 1.3), (105, 2 * 1.5 * 0.7), (101, 2 * 1.5)):
+    for cid, want in ((106, 2 * 1.5 * 1.15), (105, 2 * 1.5 * 0.7), (101, 2 * 1.5)):
         BaseTrainingStrategy._score_command, orig = (lambda *a, **k: 0.0), BaseTrainingStrategy._score_command
         try:
             got = g._score_command({"command_type": 1, "command_id": cid}, {}, chara, {})
@@ -93,6 +93,28 @@ def test_training_earns_the_performance_points_a_wanted_song_needs():
     assert score(102, {"dance": 30, "vocal": 30, "mental": 30}) == 0.0   # affordable
     g._last_turn = 73
     assert score(102) == 0.0
+
+
+def test_every_performance_point_scores_up_to_the_type_max():
+    # 24 vocal + 10 dance = 34 points x 0.03; at vocal 190/200 only 10 vocal fit.
+    g = GrandLiveStrategy.__new__(GrandLiveStrategy)
+    row = {"command_id": 101, "performance_inc_dec_info_array": [{"performance_type": 3, "value": 24},
+                                                                 {"performance_type": 1, "value": 10}]}
+    data = lambda p: {"live_data_set": {"live_performance_info": p, "command_info_array": [row]}}
+    assert abs(g._points_score({"command_id": 101}, data({"vocal": 5})) - 34 * 0.03) < 1e-9
+    assert abs(g._points_score({"command_id": 101}, data({"vocal": 190, "max_vocal": 200})) - 20 * 0.03) < 1e-9
+    assert g._points_score({"command_id": 102}, data({})) == 0.0
+
+
+def test_ura_needs_only_350_stamina_whatever_the_goal_races_need():
+    from types import SimpleNamespace
+    from career_bot.scenarios.ura import UraStrategy
+    planner = SimpleNamespace(stamina_need=lambda chara: 500)      # e.g. a Tenno Sho Spring stayer
+    ura, base = UraStrategy.__new__(UraStrategy), BaseTrainingStrategy.__new__(BaseTrainingStrategy)
+    ura.race_planner = base.race_planner = planner
+    assert ura._stat_focus(1, {"stamina": 349}) == 1.0
+    assert ura._stat_focus(1, {"stamina": 350}) == ura.STAMINA_FOCUS
+    assert base._stat_focus(1, {"stamina": 400}) == 1.0              # other scenarios: the goals' 500
 
 
 def test_preset_stat_caps_are_no_longer_loaded_so_the_scenario_caps_apply():

@@ -1,9 +1,11 @@
 import json
+import os
 import re
 from pathlib import Path
 from career_bot.core.presets import resolve_running_style
 from career_bot.core.data_store import DataStore
 from career_bot.core.delay import server_sleep
+from uma_api.client import api_error_code, is_api_error
 
 # Skill tag taxonomy (decoded from skill_data.json 'tags'): 101-104 = running style
 # (Front/Pace/Late/End), 201-204 = distance (sprint/mile/middle/long). A skill carrying a
@@ -18,6 +20,15 @@ DISTANCE_TAG_KEYS = {
 }
 STYLE_TAGS_ALL = frozenset(STYLE_TAG.values())
 DISTANCE_TAGS_ALL = frozenset(DISTANCE_TAG_KEYS.values())
+
+# Support cards whose unique effect (master type 116) adds Training Effectiveness per owned skill
+# "that increases speed", up to a cap: card id -> that cap. Only Mejiro Ramonu SSR has it
+# (+4% each, up to 5), so its decks buy speed skills during the run until the cap is owned.
+SPEED_SKILL_CARDS = {30134: 5}
+# SWEEPY_NO_AWAKENING_GOLDS=1: never buy the trainee's own awakening golds (the bases of its evolved
+# skills, e.g. Oguri Cap (Alt)'s Gourmand / Innate Experience), by hint or at full price.
+NO_AWAKENING_GOLDS = os.environ.get("SWEEPY_NO_AWAKENING_GOLDS") == "1"
+SPEED_ICON = 2001          # icon_id // 10 of the speed skills (fallback when speed_up is missing)
 
 MARK_WHITE_CIRCLE = "○"
 MARK_DOUBLE_CIRCLE = "◎"
@@ -65,7 +76,39 @@ def strip_mark(text):
     return text.strip()
 
 
+# "Obtain at least N <kind>" evolution conditions -> which owned skills the server counts. Fitted on
+# 23,272 server counts in the career logs (2026-12-04): the style (1xx) and distance (2xx) tags match
+# exactly, velocity = effect type 27 (97%) and acceleration = 31 (99.8%), only ever under-counting.
+# ponytail: recovery (9) and navigation (28) follow the same pattern unfitted; passive and dirt
+# skills are left out until a career log shows what counts for them.
+SKILL_COUNT_KINDS = {
+    "Front Runner skills": ("tag", 101), "Pace Chaser skills": ("tag", 102),
+    "Late Surger skills": ("tag", 103), "End Closer skills": ("tag", 104),
+    "sprint race skills": ("tag", 201), "mile race skills": ("tag", 202),
+    "medium race skills": ("tag", 203), "long race skills": ("tag", 204),
+    "skills that increase velocity": ("ability", 27), "skills that increase acceleration": ("ability", 31),
+    "skills that recover endurance": ("ability", 9), "skills that increase navigation": ("ability", 28),
+}
+COUNT_CONDITION = re.compile(r"Obtain at least (\d+) (.+)$")
+
+
+def skill_upgrade_progress(chara_info):
+    """Evolved-skill condition progress from chara_info.skill_upgrade_info_array, as
+    [{condition_id, current, total, done}]. [] when the career reports none."""
+    out = []
+    for row in (chara_info or {}).get("skill_upgrade_info_array") or []:
+        total = int(row.get("total_count") or 0)
+        current = int(row.get("current_count") or 0)
+        out.append({"condition_id": int(row.get("condition_id") or 0), "current": current,
+                    "total": total, "done": total > 0 and current >= total})
+    return out
+
+
 class SkillBuyer:
+    # evolved skill id -> the gold it replaced. Class default so a buyer with no map owns nothing extra.
+    evolved_base = {}
+    evolved_by_condition = {}
+
     def __init__(self, base_dir, data_store=None):
         self.base_dir = Path(base_dir)
         self.data_store = data_store or DataStore(base_dir)
@@ -74,6 +117,7 @@ class SkillBuyer:
         self.skill_costs = {}
         self.skill_grade_values = {}
         self.skill_tags = {}
+        self.speed_skill_ids = set()
         self.skill_id_exists = set()
         self.group_to_skill_ids = {}
         self.skill_to_group_id = {}
@@ -101,6 +145,31 @@ class SkillBuyer:
         self._load()
 
     def _load(self):
+        try:
+            evolved = self.data_store.evolved_skills() or {}
+            self.evolved_base = {int(sid): int((info or {}).get("base_skill_id") or 0)
+                                 for sid, info in evolved.items()}
+            # evolution condition id -> the gold that evolves (the server lists this career's
+            # evolutions by condition id in chara_info.skill_upgrade_info_array)
+            self.evolved_by_condition = {int(c["id"]): int(info.get("base_skill_id") or 0)
+                                         for info in evolved.values() for c in info.get("conditions") or []}
+            # base gold -> {card_id: awakening level that unlocks it} (the base is the card's own
+            # available_skill_set skill at need_rank == the evolution's rank)
+            # evolved skill id -> {num: [condition ids]}: each num is one requirement, its sub_nums
+            # alternatives (Taiki's Frontier Spirit: Mile CS twice OR three 1600 m G1s)
+            self.evolved_slots, self.condition_text = {}, {}
+            for sid, info in evolved.items():
+                for c in info.get("conditions") or []:
+                    self.condition_text[int(c["id"])] = str(c.get("text") or "")
+                    self.evolved_slots.setdefault(int(sid), {}).setdefault(int(c.get("num") or 0), []).append(int(c["id"]))
+            self.evolved_awakening = {}
+            for info in evolved.values():
+                base = int(info.get("base_skill_id") or 0)
+                if base:
+                    self.evolved_awakening.setdefault(base, {})[int(info.get("card_id") or 0)] = int(info.get("rank") or 0)
+        except Exception:
+            self.evolved_base, self.evolved_by_condition, self.evolved_awakening, self.evolved_slots = {}, {}, {}, {}
+            self.condition_text = {}
         data = self.data_store.skill_data()
         if not data:
             return
@@ -110,6 +179,7 @@ class SkillBuyer:
             self.skill_costs = {}
             self.skill_grade_values = {}
             self.skill_tags = {}
+            self.skill_abilities = {}
             self.skill_to_group_id = {}
             for raw_id, raw_info in data.items():
                 skill_id = int(raw_id)
@@ -120,6 +190,10 @@ class SkillBuyer:
                     self.skill_grade_values[skill_id] = int(raw_info.get("grade_value") or 0)
                     tags = raw_info.get("tags")
                     self.skill_tags[skill_id] = [int(t) for t in tags] if isinstance(tags, list) else []
+                    self.skill_abilities[skill_id] = set(raw_info.get("abilities") or [])
+                    icon = int(raw_info.get("icon_id") or 0) // 10
+                    if raw_info.get("speed_up", icon == SPEED_ICON):
+                        self.speed_skill_ids.add(skill_id)
                     group_id = int(raw_info.get("group_id") or 0)
                     if group_id:
                         self.skill_to_group_id[skill_id] = group_id
@@ -132,6 +206,8 @@ class SkillBuyer:
         for skill_id in self.skill_names:
             group_id = self.skill_to_group_id.get(skill_id) or (skill_id if skill_id < 100000 else skill_id // 10)
             self.skill_to_group_id[skill_id] = group_id
+            if self.skill_rarities.get(skill_id) == 6:
+                continue        # evolved skill: earned at the end of a career, never sold for SP
             self.group_to_skill_ids.setdefault(group_id, []).append(skill_id)
         
         for group_id, ids in self.group_to_skill_ids.items():
@@ -149,6 +225,13 @@ class SkillBuyer:
             grade_value if grade_value > 0 else 999999,
             int(skill_id),
         )
+
+    def _owned_ids(self, chara):
+        """Skill ids the uma owns. An evolved skill replaces its base gold and sits in a group of
+        its own, so the base is counted as owned too -- otherwise the gold looks unowned and is
+        bought again."""
+        owned = {int(item.get("skill_id") or 0) for item in chara.get("skill_array") or []}
+        return owned | {self.evolved_base[sid] for sid in owned if self.evolved_base.get(sid)}
 
     def _tier_ids(self, group_id, rarity):
         ids = [
@@ -281,6 +364,122 @@ class SkillBuyer:
             self.failed_this_career.update(int(c.get("skill_id") or 0) for c in selected)
         return state, bought
 
+    def evolvable_golds(self, chara):
+        """The golds this career can evolve (each evolved skill grades ~633 against the gold's ~508,
+        and only an OWNED gold evolves at the finish), from the evolutions the server reports."""
+        conds = {int(r.get("condition_id") or 0) for r in (chara or {}).get("skill_upgrade_info_array") or []}
+        return {g for c, g in self.evolved_by_condition.items() if c in conds and g}
+
+    def _evolvable_candidates(self, chara, preset):
+        """Buyable evolvable golds. Not gated on running style: the evolution needs it owned, not used."""
+        golds = self.evolvable_golds(chara) - self._banned_golds(chara)
+        if not golds:
+            return []
+        scope = {**preset, "learn_skill_only_user_provided": False, "skill_fit_gate": False}
+        out = [{**c, "priority": -1} for c in self._candidates(chara, scope) if c["skill_id"] in golds]
+        return out + self._awakening_candidates(chara, golds - {c["skill_id"] for c in out}, preset)
+
+    def _banned_golds(self, chara):
+        """The trainee's awakening golds when SWEEPY_NO_AWAKENING_GOLDS=1, else nothing."""
+        if not NO_AWAKENING_GOLDS:
+            return set()
+        card = int((chara or {}).get("card_id") or 0)
+        return {sid for sid, cards in getattr(self, "evolved_awakening", {}).items() if card in cards}
+
+    def _awakening_candidates(self, chara, golds, preset=None):
+        """The trainee's own awakening golds among `golds` that no hint lists (113 Grandmasters
+        careers on 2026-12-04 never owned Taiki's, Suzuka's, Bakushin's or Curren's: the skill menu
+        is built from hints only), offered at full price with any unowned white bundled in.
+        ponytail: the server accepting a hintless awakening gold is unverified (no capture of the real
+        client buying one); a refusal is latched in failed_this_career, so it costs one request a career."""
+        card = int((chara or {}).get("card_id") or 0)
+        talent = int((chara or {}).get("talent_level") or 0)
+        owned = self._owned_ids(chara)
+        blacklist = self._blacklist(preset or {})
+        # a gold hint is the hint path's call (it may have skipped it on purpose); a white-only hint
+        # (Taiki's Productive Plan for Mile Maven) never offers the gold, so it does not count
+        hinted = {int(t.get("group_id") or 0) for t in (chara or {}).get("skill_tips_array") or []
+                  if int(t.get("rarity") or 0) >= 2}
+        out = []
+        for sid in sorted(golds):
+            need = (getattr(self, "evolved_awakening", {}).get(sid) or {}).get(card)
+            group = self.skill_to_group_id.get(sid, sid // 10)
+            name = self.skill_names.get(sid, str(sid))
+            if (not need or talent < need or sid in self.failed_this_career or group in hinted
+                    or norm(name) in blacklist or norm(strip_mark(name)) in blacklist
+                    or self._owns_equal_or_better(sid, owned)):
+                continue
+            whites = self._unowned_white_tiers(group, owned)
+            cost = sum(int(self.skill_costs.get(s) or 0) or self._estimate_cost({"skill_id": s}) for s in [sid, *whites])
+            grade = int(self.skill_grade_values.get(sid, 0))
+            out.append({"skill_id": sid, "group_id": group, "tip_rarity": 2, "hint_level": 0,
+                        "name": name, "priority": -1, "cost": cost,
+                        "grade_value": grade, "fits": True, "value_per_sp": grade / max(cost, 1),
+                        "bundled_skill_ids": whites, "resolution_reason": "awakening",
+                        "failed_scope": None, "candidate_skill_ids": [sid], "awakening": True})
+        return out
+
+    def _buy_evolvable_now(self, client, state, chara, preset, points, turn):
+        """Must-buy the trainee's evolvable golds during the run, as soon as SP covers one."""
+        listed = [c for c in self._evolvable_candidates(chara, preset)
+                  if c["skill_id"] not in self.failed_this_career]
+        selected, spent = [], 0
+        for c in listed:
+            cost = int(c.get("cost") or self._estimate_cost(c))
+            if spent + cost <= points:
+                selected.append(c)
+                spent += cost
+        if not selected:
+            return state, 0
+        self.last_candidates = [dict(c) for c in listed]
+        self.last_selected = [dict(c) for c in selected]
+        state, bought = self._buy_batch(client, state, selected, turn, retry_205=0)
+        if not bought:
+            self.failed_this_career.update(int(c["skill_id"]) for c in selected)   # same latch as tier 0
+        return state, bought
+
+    def speed_skill_need(self, chara):
+        """(skills that count, still missing) for the deck's per-speed-skill card, or (0, 0).
+        Counted per skill group (a gold and its white are one), so it never counts a skill twice."""
+        target = max([SPEED_SKILL_CARDS.get(int(c.get("support_card_id") or 0), 0)
+                      for c in (chara or {}).get("support_card_array") or []], default=0)
+        if not target:
+            return 0, 0
+        owned = self._owned_ids(chara) | self.bought_this_career
+        have = {self.skill_to_group_id.get(s, s) for s in owned if s in self.speed_skill_ids}
+        return target, max(0, target - len(have))
+
+    def _buy_speed_skills_now(self, client, state, chara, preset, points, turn):
+        """Mejiro Ramonu's unique effect: +Training Effectiveness per owned speed skill (up to 5), so
+        every training turn before the 5th is worth less. Buys the cheapest available speed skills
+        (fitting ones first, user blacklist respected) as soon as SP covers them, one per group."""
+        _, need = self.speed_skill_need(chara)
+        if not need:
+            return state, 0
+        owned = self._owned_ids(chara) | self.bought_this_career
+        have = {self.skill_to_group_id.get(s, s) for s in owned if s in self.speed_skill_ids}
+        scope = {**preset, "learn_skill_only_user_provided": False, "skill_fit_gate": False}
+        pool = [c for c in self._candidates(chara, scope)
+                if c["skill_id"] in self.speed_skill_ids and c["skill_id"] not in self.failed_this_career
+                and c["group_id"] not in have]
+        pool.sort(key=lambda c: (0 if c.get("fits", True) else 1,
+                                 int(c.get("cost") or self._estimate_cost(c)), c["skill_id"]))
+        selected, spent, groups = [], 0, set()
+        for c in pool:
+            cost = int(c.get("cost") or self._estimate_cost(c))
+            if len(selected) < need and c["group_id"] not in groups and spent + cost <= points:
+                selected.append(c)
+                groups.add(c["group_id"])
+                spent += cost
+        if not selected:
+            return state, 0
+        self.last_candidates = [dict(c) for c in pool]
+        self.last_selected = [dict(c) for c in selected]
+        state, bought = self._buy_batch(client, state, selected, turn, retry_205=0)
+        if not bought:
+            self.failed_this_career.update(int(c["skill_id"]) for c in selected)   # same latch as tier 0
+        return state, bought
+
     @staticmethod
     def _before_goal(preset):
         """The preset's BEFORE GOAL RACES skill names (Skills tab section)."""
@@ -322,6 +521,98 @@ class SkillBuyer:
             self.failed_this_career.update(int(c.get("skill_id") or 0) for c in selected)
         return state, bought
 
+    def ready_evolutions(self, chara):
+        """Evolved skills to take at the close-out (runner -> client.close_career -> factor_select's
+        skill_id_array): base gold owned and every listed condition done in
+        chara_info.skill_upgrade_info_array (a num with several sub_nums is met by any one of them,
+        as the client's condition dialog shows them). Learning one by gain_skills is refused (525)."""
+        progress = skill_upgrade_progress(chara)
+        listed = {p["condition_id"] for p in progress}
+        done = {p["condition_id"] for p in progress if p["done"]}
+        owned = ({int(s.get("skill_id") or 0) for s in (chara or {}).get("skill_array") or []}
+                 | set(getattr(self, "bought_this_career", ())))   # a gold bought in the finish dump
+        return sorted(esid for esid, slots in getattr(self, "evolved_slots", {}).items()
+                      if self.evolved_base.get(esid) in owned and esid not in owned
+                      and all(ids and set(ids) <= listed and done & set(ids) for ids in slots.values()))
+
+    def _counts_toward(self, skill_id, rule):
+        kind, value = rule
+        if kind == "tag":
+            return value in (self.skill_tags.get(skill_id) or [])
+        return value in (getattr(self, "skill_abilities", {}).get(skill_id) or ())
+
+    def evolution_skill_needs(self, chara):
+        """[(evolved id, base gold, [(rule, missing)])] for this trainee's evolutions that only lack
+        skill-count conditions: each unmet slot is reduced to its cheapest "Obtain at least N <kind>"
+        option, and an evolution with an unmet slot that no skill can fill is left out."""
+        progress = {p["condition_id"]: p for p in skill_upgrade_progress(chara)}
+        owned = ({int(s.get("skill_id") or 0) for s in (chara or {}).get("skill_array") or []}
+                 | set(getattr(self, "bought_this_career", ())))
+        out = []
+        for esid, slots in getattr(self, "evolved_slots", {}).items():
+            if esid in owned or not all(ids and set(ids) <= progress.keys() for ids in slots.values()):
+                continue                       # taken already, or another card's evolution
+            needs = []
+            for ids in slots.values():
+                if any(progress[c]["done"] for c in ids):
+                    continue
+                options = []
+                for c in ids:
+                    m = COUNT_CONDITION.match(getattr(self, "condition_text", {}).get(c, ""))
+                    rule = m and SKILL_COUNT_KINDS.get(m.group(2))
+                    if rule:
+                        options.append((rule, progress[c]["total"] - progress[c]["current"]))
+                if not options:
+                    needs = None
+                    break
+                needs.append(min(options, key=lambda o: o[1]))
+            if needs:
+                out.append((esid, self.evolved_base.get(esid), needs))
+        return out
+
+    def _evolution_condition_picks(self, chara, pool, points, evolvable=()):
+        """The cheapest skills from `pool` that finish each evolution's skill-count conditions, a skill
+        counting toward every rule it meets (Rudolf's Eyes of an Emperor: 2 medium + 2 acceleration
+        skills, one short of each on 2026-12-04). Only a skill that opens a NEW group counts: a ◎ over
+        an owned ○, or a gold over its own white, replaces it and adds nothing. An evolution is bought
+        for only when its base gold is owned or among `evolvable`, and when the whole set fits in the SP
+        left after the evolvable golds, priced as _take will price it: half a set would be wasted SP."""
+        owned = self._owned_ids(chara) | set(getattr(self, "bought_this_career", ()))
+        group = lambda sid: self.skill_to_group_id.get(sid, sid // 10)
+        scratch, in_batch = [], set()
+        spent = self._take(list(evolvable), scratch, in_batch, 0, points)
+        bought_golds = owned | {c["skill_id"] for c in scratch}
+        used_groups = {group(s) for s in owned} | {group(c["skill_id"]) for c in scratch}
+        picks = []
+        for esid, base, needs in self.evolution_skill_needs(chara):
+            if base and base not in bought_golds:
+                continue                   # its gold will not be bought: the evolution can't happen
+            missing = [[rule, n] for rule, n in needs]
+            sel, groups = [], set(used_groups)
+            while any(n > 0 for _, n in missing):
+                def gain(c):
+                    if group(c["skill_id"]) in groups:
+                        return 0
+                    return sum(1 for rule, n in missing if n > 0 and self._counts_toward(c["skill_id"], rule))
+                options = [c for c in pool if gain(c)]
+                if not options:
+                    break
+                best = min(options, key=lambda c: (-gain(c), int(c.get("cost") or self._estimate_cost(c))))
+                for m in missing:
+                    if m[1] > 0 and self._counts_toward(best["skill_id"], m[0]):
+                        m[1] -= 1
+                sel.append(best)
+                groups.add(group(best["skill_id"]))
+            if any(n > 0 for _, n in missing):
+                continue
+            trial, trial_batch = list(scratch), set(in_batch)
+            trial_spent = self._take(sel, trial, trial_batch, spent, points)
+            if len(trial) - len(scratch) != len(sel):
+                continue                   # the whole set doesn't fit after the golds: buy none of it
+            scratch, in_batch, spent, used_groups = trial, trial_batch, trial_spent, groups
+            picks += [{**c, "priority": -1, "resolution_reason": f"evolution {esid}"} for c in sel]
+        return picks
+
     def buy(self, client, state, preset, force=False):
         data = state.get("data") or {}
         chara = data.get("chara_info") or data.get("single_mode_chara_light") or {}
@@ -343,6 +634,10 @@ class SkillBuyer:
         # 25 careers: 69% of all skills (517/751) were bought at turn 78. A tier-0 pick is bought for
         # the races it is supposed to WIN, so it is taken the moment SP covers it.
         if not force:
+            for step in (self._buy_speed_skills_now, self._buy_evolvable_now):
+                state, got = step(client, state, chara, preset, points, turn)
+                if got:
+                    return state, got    # SP changed: the rest waits a turn rather than price on stale SP
             return self._buy_tier0_now(client, state, chara, preset, points, turn)
 
         # Career-end dump: buy the user's listed/tier skills first (TIER 0 -> 1 -> 2 ...), then spend
@@ -351,9 +646,11 @@ class SkillBuyer:
         # relaxed extras are reached only once nothing better is left. Set skill_dump_leftover=false to
         # buy ONLY the user's tiers (then it buys nothing when the tiers are empty/already owned).
         candidates = self._candidates(chara, {**preset, "learn_skill_only_user_provided": True})
+        evolvable = self._evolvable_candidates(chara, preset)        # before even the user's tiers
+        candidates = evolvable + [c for c in candidates if c["skill_id"] not in {e["skill_id"] for e in evolvable}]
+        unlisted, blacklisted = [], []
         if preset.get("skill_dump_leftover", True):
             seen = {c["skill_id"] for c in candidates}
-            unlisted, blacklisted = [], []
             for bucket, relaxed in (
                 (unlisted, {**preset, "learn_skill_only_user_provided": False, "skill_fit_gate": False}),
                 (blacklisted, {**preset, "learn_skill_only_user_provided": False, "learn_skill_blacklist": [], "skill_fit_gate": False}),
@@ -362,40 +659,30 @@ class SkillBuyer:
                     if extra["skill_id"] not in seen:
                         seen.add(extra["skill_id"])
                         bucket.append(extra)
-            # The user's order: their own tiers, then GOLD skills, then the rest. The leftover sort put
-            # every unlisted ○ (priority 500) and cheap white (best grade per SP) ahead of golds: on
-            # 2026-10-20 a front runner was offered Top Runner in 7 of 10 careers and never bought it.
-            # Only golds this uma can use jump the queue; wrong-style ones stay with the rest.
-            golds = [c for c in unlisted
-                     if c.get("fits", True) and self.skill_rarities.get(int(c["skill_id"])) == 2]
-            candidates += golds + [c for c in unlisted if c not in golds] + blacklisted
-
-        self.last_candidates = [dict(item) for item in candidates]
-        if not candidates:
+        # The user's tiers first, in their order; then the unlisted skills as a group knapsack for the
+        # most grade (= rank points, ~1:1) the leftover SP buys; then blacklisted ones with what is left.
+        # Golds-first (2026-10-20) was dropped on 2026-12-02 at the user's request: golds return ~1.6
+        # grade per SP against ~1.8-2.0 for whites, and a replay of 30 Grandmasters careers' real
+        # end menus put the knapsack +470 grade ahead of golds-first in every one of them.
+        self.last_candidates = [dict(item) for item in candidates + unlisted + blacklisted]
+        if not self.last_candidates:
             self.last_selected = []
             self.last_attempt = []
             self.last_result = {"skip": "no_candidates", "points": points}
             return state, 0
 
-        # End-of-career dump: no SP reservation -- spend greedily in priority order so listed
-        # (lowest-priority-number) skills are bought first, then leftover SP fills in the rest.
-        selected = []
-        spent = 0
-        in_batch = set()
-        for candidate in candidates:
-            if candidate["skill_id"] in in_batch:
-                continue                     # already in this batch as a gold's white prerequisite
-            cost = int(candidate.get("cost") or self._estimate_cost(candidate))
-            # A gold's price includes its unowned white. If that white is already in this batch (Top
-            # Runner after a listed Leader's Pride), drop it from the bundle and its price from the
-            # cost -- it was counted twice, making the gold look 180 SP dearer than it is.
-            bundled = candidate.get("bundled_skill_ids") or []
-            cost -= sum(self._estimate_cost({"skill_id": b, "hint_level": 0}) for b in bundled if b in in_batch)
-            if spent + cost <= points:
-                kept = [b for b in bundled if b not in in_batch]
-                selected.append({**candidate, "cost": cost, "bundled_skill_ids": kept})
-                spent += cost
-                in_batch.update([candidate["skill_id"], *kept])
+        picks = self._evolution_condition_picks(chara, candidates[len(evolvable):] + unlisted, points, evolvable)
+        if picks:      # right after the evolvable golds, ahead of the user's tiers
+            ids, n = {p["skill_id"] for p in picks}, len(evolvable)
+            candidates = candidates[:n] + picks + [c for c in candidates[n:] if c["skill_id"] not in ids]
+            unlisted = [c for c in unlisted if c["skill_id"] not in ids]
+        selected, in_batch = [], set()
+        spent = self._take(candidates, selected, in_batch, 0, points)
+        owned = self._owned_ids(chara)
+        spent = self._take(self._best_for_sp(unlisted, owned, in_batch, points - spent),
+                           selected, in_batch, spent, points)
+        spent = self._take(unlisted, selected, in_batch, spent, points)   # SP the knapsack left
+        self._take(blacklisted, selected, in_batch, spent, points)
 
         if not selected:
             self.last_selected = []
@@ -408,6 +695,63 @@ class SkillBuyer:
         current_state, total_bought = self._buy_batch(client, state, selected, turn)
             
         return current_state, total_bought
+
+    def _batch_cost(self, candidate, in_batch):
+        """(cost, bundle kept): a gold's price includes its unowned whites; a white already in this
+        batch (Top Runner after a listed Leader's Pride) is dropped from the bundle and the price."""
+        bundled = candidate.get("bundled_skill_ids") or []
+        cost = int(candidate.get("cost") or self._estimate_cost(candidate))
+        cost -= sum(self._estimate_cost({"skill_id": b, "hint_level": 0}) for b in bundled if b in in_batch)
+        return cost, [b for b in bundled if b not in in_batch]
+
+    def _take(self, candidates, selected, in_batch, spent, points):
+        """Greedy fill in the given order; returns the SP spent so far."""
+        for candidate in candidates:
+            if candidate["skill_id"] in in_batch:
+                continue                     # already in this batch as a gold's white prerequisite
+            cost, kept = self._batch_cost(candidate, in_batch)
+            if spent + cost <= points:
+                selected.append({**candidate, "cost": cost, "bundled_skill_ids": kept})
+                spent += cost
+                in_batch.update([candidate["skill_id"], *kept])
+        return spent
+
+    def _best_for_sp(self, candidates, owned, in_batch, budget):
+        """The candidates that buy the most grade for `budget` SP: a knapsack with at most one option
+        per skill group (a gold and its white are one group; the gold's price carries the white).
+        Value = the skill's grade minus the best grade already owned or in the batch for that group,
+        since only a group's top tier counts. Returned best grade-per-SP first."""
+        budget = max(0, int(budget))
+        have = set(owned) | set(in_batch)
+        groups = {}
+        for c in candidates:
+            sid = int(c["skill_id"])
+            if sid in in_batch:
+                continue
+            gid = c.get("group_id") or self.skill_to_group_id.get(sid) or sid
+            cost, _ = self._batch_cost(c, in_batch)
+            grade = int(c.get("grade_value") or self.skill_grade_values.get(sid, 0))
+            value = grade - max(0, self._max_owned_grade_in_group(gid, have))
+            if value > 0 and 0 < cost <= budget:
+                groups.setdefault(gid, []).append((cost, value, c))
+        # ponytail: O(groups x budget) DP, ~40 groups x 3,000 SP; fine for one call per career.
+        best = [0] * (budget + 1)            # best[b] = most grade for at most b SP
+        picks = []                            # per group: chosen option index for each budget, or -1
+        for options in groups.values():
+            nxt, pick = best[:], [-1] * (budget + 1)
+            for i, (cost, value, _) in enumerate(options):
+                for b in range(budget, cost - 1, -1):
+                    if best[b - cost] + value > nxt[b]:
+                        nxt[b], pick[b] = best[b - cost] + value, i
+            best = nxt
+            picks.append((options, pick))
+        chosen, b = [], budget
+        for options, pick in reversed(picks):
+            if pick[b] >= 0:
+                cost, value, c = options[pick[b]]
+                chosen.append((value / cost, c))
+                b -= cost
+        return [c for _, c in sorted(chosen, key=lambda x: -x[0])]
 
     def preview(self, state, preset, force=False):
         data = state.get("data") or {}
@@ -544,11 +888,12 @@ class SkillBuyer:
         return bool(style_in) and style_tag not in style_in
 
     def _candidates(self, chara, preset):
-        owned = {int(item.get("skill_id") or 0) for item in chara.get("skill_array") or []}
+        owned = self._owned_ids(chara)
         owned_groups = {self.skill_to_group_id.get(skill_id, skill_id // 10) for skill_id in owned}
         priority = self._priority_context(preset)
         blacklist = self._blacklist(preset)
         style_tag, dist_tags = self._uma_fit_profile(chara, preset)
+        banned = self._banned_golds(chara)
         result = []
         for tip in chara.get("skill_tips_array") or []:
             resolved = self.resolve_skill_tip(tip, owned, owned_groups, priority, blacklist, preset,
@@ -556,6 +901,8 @@ class SkillBuyer:
             if not resolved or resolved.get("skip_reason"):
                 continue
             sid = resolved["resolved_skill_id"]
+            if sid in banned:
+                continue
             grade_value = int(self.skill_grade_values.get(sid, 0))
             cost = int(resolved["cost"] or 0)
             result.append({
@@ -746,7 +1093,7 @@ class SkillBuyer:
             group_id = int(tip.get("group_id") or 0)
             valid_tips.update(self.group_to_skill_ids.get(group_id, []))
 
-        owned_ids = {int(s.get("skill_id") or 0) for s in chara.get("skill_array") or []}
+        owned_ids = self._owned_ids(chara)
         points = int(chara.get("skill_point") or 0)
         selected_total_cost = 0
         valid_candidates = []
@@ -757,7 +1104,7 @@ class SkillBuyer:
             if skill_id <= 0 or item.get("skip_reason"):
                 item["preflight_error"] = "invalid_skill"
                 continue
-            if skill_id not in valid_tips:
+            if skill_id not in valid_tips and not item.get("awakening"):
                 item["preflight_error"] = "not_in_tips"
                 continue
             # Never re-buy a skill already owned at an equal-or-better tier: the game accepts
@@ -839,6 +1186,17 @@ class SkillBuyer:
                 event["result"] = self.last_result
                 return cur, bought_total
             self._failed_for_turn(turn).update(int(item["skill_id"]) for item in valid_candidates)
+            # an unverified hintless awakening gold the server refuses TWICE is never re-sent this
+            # career; one strike forgives a desync 205 (the finish dump's stale-SID reload retries).
+            # 201/208 are session faults, not refusals.
+            if api_error_code(exc) is not None and not is_api_error(exc, 201, 208):
+                strikes = self.__dict__.setdefault("awakening_strikes", {})
+                for item in valid_candidates:
+                    if item.get("awakening"):
+                        sid = int(item["skill_id"])
+                        strikes[sid] = strikes.get(sid, 0) + 1
+                        if strikes[sid] >= 2:
+                            self.failed_this_career = getattr(self, "failed_this_career", set()) | {sid}
             self.last_result = {"result": "failed", "turn": turn, "error": str(exc), "payload": payload}
             event["result"] = self.last_result
             return state, 0

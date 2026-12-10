@@ -79,7 +79,10 @@ class EventManager:
         # uma_runtime/ so we never touch the regenerated data/ files.
         self._overrides_path = self.base_dir / "uma_runtime" / "event_overrides.json"
         self._seen_path = self.base_dir / "uma_runtime" / "events_seen.json"
-        self._choice_outcomes_path = self.base_dir / "uma_runtime" / "event_choice_outcomes.json"
+        # Keyed by OPTION NUMBER (gain_select_id_index). The older event_choice_outcomes.json was
+        # keyed by select_index -- 1 on every option of most events -- and recorded under the
+        # pre-2026-12-02 off-by-one, so its slots mix options; it is left on disk, unread.
+        self._choice_outcomes_path = self.base_dir / "uma_runtime" / "event_option_outcomes.json"
         self._name_to_groups = {}   # normalized skill name -> {group_id} (for build-hint matching)
         self._skill_id_to_group = {}  # skill_id -> group_id (for outcomes-DB hint matching)
         self._outcome_db = None     # data/support_event_outcomes.json, lazy-loaded on first pick
@@ -192,7 +195,7 @@ class EventManager:
                     # The game's select_index per position THIS sighting. NOT stable across
                     # sightings (e.g. "Victory!" shows subsets of 1..4), so outcomes/labels
                     # are keyed by select_index and mapped to positions via this list.
-                    "choice_selects": [int(c.get("select_index") or 0) for c in choices],
+                    "choice_selects": [self.option_number(c, i) for i, c in enumerate(choices)],
                 })
                 seen[story_id] = entry
                 self._seen_path.parent.mkdir(parents=True, exist_ok=True)
@@ -342,7 +345,7 @@ class EventManager:
             # never raise into the career loop. Matches the fail-silent pattern used by every
             # other path in this module (so a bad file degrades to the blind fallback, not a crash).
             try:
-                sel = str(int(choice.get("select_index") or 0))
+                sel = str(self.option_number(choice, i))
                 slot = learned.get(sel) or {}
                 if int(slot.get("n") or 0) < self.MIN_OUTCOME_SAMPLES:
                     continue
@@ -381,7 +384,7 @@ class EventManager:
                 return None
             best_idx, best_n = None, 0
             for i, choice in enumerate(choices):
-                sel = str(int(choice.get("select_index") or 0))
+                sel = str(self.option_number(choice, i))
                 hints = (learned.get(sel) or {}).get("hints") or []
                 n = sum(1 for g in hints if g in wanted)
                 if n > best_n:
@@ -389,6 +392,13 @@ class EventManager:
             return best_idx
         except Exception:
             return None
+
+    @staticmethod
+    def option_number(choice, i):
+        """The option's own number: gain_select_id_index (what check_event sends), else its 1-based
+        position. NOT select_index, which is 1 on every option of most events. The GameTora DB's
+        `n` is a position instead (top to bottom), so the DB pickers match `n` against i + 1."""
+        return int((choice or {}).get("gain_select_id_index") or 0) or i + 1
 
     def _outcome_db_map(self):
         """Lazy-load the ground-truth per-choice outcomes DB (data/support_event_outcomes.json,
@@ -472,7 +482,7 @@ class EventManager:
         if best_n is None:
             return None
         for i, choice in enumerate(choices):
-            if int(choice.get("select_index") or (i + 1)) == best_n:
+            if i + 1 == best_n:
                 return i
         return None
 
@@ -503,9 +513,9 @@ class EventManager:
         best = max(db_choices, key=energy_of, default=None)
         if best is None or energy_of(best) <= 0:
             return None                       # no energy on any option -> let the caller fall back
-        best_n = int(best.get("n") or 0)      # DB `n` is the game select_index (1-based)
+        best_n = int(best.get("n") or 0)      # DB `n` is the option's 1-based position
         for i, choice in enumerate(choices):
-            if int(choice.get("select_index") or (i + 1)) == best_n:
+            if i + 1 == best_n:
                 return i
         return None
 
@@ -536,7 +546,7 @@ class EventManager:
             return None   # effectively tied -> no information; let curated/learned/fallback decide
         best_n = max(scored, key=scored.get)
         for i, choice in enumerate(choices):
-            sel = int(choice.get("select_index") or (i + 1))
+            sel = i + 1
             if sel == best_n:
                 return i
         return None
@@ -573,7 +583,7 @@ class EventManager:
         story_id = str(event.get("story_id", ""))
 
         if story_id == "400004002":
-            return 2
+            return 1        # the second option (was the wire value 2 when positions went out raw)
 
         choices = ((event.get("event_contents_info") or {}).get("choice_array") or [])
         if not choices:
@@ -647,8 +657,7 @@ class EventManager:
         if outcome_data:
             outcomes = outcome_data.get("outcomes", {})
             for i, choice in enumerate(choices):
-                select_index = str(choice.get("select_index", ""))
-                if outcomes.get(select_index) == "good":
+                if outcomes.get(str(self.option_number(choice, i))) == "good":
                     self._record_seen(story_id, event, num, i, "db")
                     return i
 
@@ -661,7 +670,8 @@ class EventManager:
             self._record_seen(story_id, event, num, learned_idx, "learned")
             return learned_idx
 
-        # 4) Fallback: second choice when available, else the only one.
+        # 4) Fallback: second choice when available, else the only one. (Until 2026-12-02 this
+        # landed on the FIRST option: the position went out raw and the server counts from 1.)
         fallback = 1 if num > 1 else 0
         self._record_seen(story_id, event, num, fallback, "fallback")
         return fallback

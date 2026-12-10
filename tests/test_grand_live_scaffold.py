@@ -91,7 +91,8 @@ def test_career_load_probe_covers_every_scenario():
     this map makes its `pinned in EP` check fail, so the probe skips that namespace entirely and an
     ALREADY-RUNNING career of that type can never be resumed -- the live Grand Live failure."""
     ep = UmaClient.CAREER_LOAD_EP
-    assert set(ep) == {1, 2, 3, 4}, "every playable scenario must be probeable"
+    assert set(ep) == {1, 2, 3, 4, 5}, "every playable scenario must be probeable"
+    assert ep[5] == "single_mode_venus/load"
     assert ep[3] == "single_mode_live/load"
     assert ep[4] == "single_mode_free/load"
     assert ep[2] == "single_mode_team/load"

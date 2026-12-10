@@ -21,21 +21,32 @@ DIRECT_TABLES = [
     "single_mode_route_race",   # race_set_id -> per-turn goals (races + fan goals + finale)
     "single_mode_race_group",   # race_group_id -> race_program_id (a goal can target a GROUP of races)
     "single_mode_story_data",   # story_id -> owning support_card_id / card_id (event catalog)
+    "single_mode_hint_gain",    # support_card_id -> the skills its hint events can teach (gain_type 0)
     "succession_relation",         # relation_type -> relation_point (inheritance-affinity points)
     "succession_relation_member",  # chara_id -> relation_type (which charas share each affinity group)
+    "single_mode_wins_saddle",     # win_saddle id -> win_saddle_type (3 = G1), for the succession point
     "single_mode_live_square",        # Grand Live Master Square: perf_type/perf_value = the COST
     "single_mode_live_master_bonus",  # square_id -> the reward it pays (gain_type + values)
     "single_mode_live_song_list",     # the 40xxx SONG squares + their live_bonus_type/value
+    "single_mode_venus_spirit_group",     # Grandmasters (scenario 5, single_mode_venus)
+    "single_mode_venus_spirit_effect",
+    "single_mode_venus_crystal_group",
+    "single_mode_venus_training_plate",
+    "single_mode_venus_sprace_data",
+    "skill_upgrade_description",      # evolved skill: card_id + awakening rank -> evolved skill_id
+    "skill_upgrade_condition",        # description_id -> the conditions that unlock the evolution
 ]
 
 TEXT_DATA_CATEGORIES = {
     "cat_4_text": 4,
     "cat_28_text": 28,
     "cat_47_text": 47,
+    "cat_48_text": 48,     # skill effect text
     "cat_75_text": 75,
     "cat_147_text": 147,
     "cat_181_text": 181,
     "cat_209_text": 209,   # Grand Live Master Square titles
+    "cat_290_text": 290,   # evolved-skill condition text, by skill_upgrade_condition id
 }
 
 
@@ -251,6 +262,17 @@ def master_rows(master_data, name):
     return master_data.get("tables", {}).get(name) or master_data.get("text", {}).get(name) or []
 
 
+def _raises_speed(row):
+    """A skill "that increases speed" (what Mejiro Ramonu's unique effect counts): a speed icon
+    (2001x) and a positive target-speed ability (type 27). Both, so a scenario or debuff skill that
+    only shares one of them is never counted."""
+    if int(row.get("icon_id") or 0) // 10 != 2001:
+        return False
+    return any(int(row.get(f"ability_type_{i}_{j}") or 0) == 27
+               and float(row.get(f"float_ability_value_{i}_{j}") or 0) > 0
+               for i in (1, 2) for j in (1, 2, 3))
+
+
 def synthesize_skill_data(base_dir, master_data):
     data_dir = Path(base_dir) / "data"
     skill_names = text_map(master_rows(master_data, "cat_47_text"))
@@ -280,6 +302,12 @@ def synthesize_skill_data(base_dir, master_data):
             "tags": tags,
             "icon_id": int(row.get("icon_id") or 0),
             "skill_category": int(row.get("skill_category") or 0),
+            "speed_up": _raises_speed(row),
+            # every effect the skill GIVES (27 target speed, 31 acceleration, 9 recovery, ...): what the
+            # evolution conditions "skills that increase velocity/acceleration" count. A negative value
+            # is a debuff on other runners (Subdued Front Runners drains stamina), never counted.
+            "abilities": sorted({int(row.get(f"ability_type_{i}_{j}") or 0) for i in (1, 2) for j in (1, 2, 3)
+                                 if float(row.get(f"float_ability_value_{i}_{j}") or 0) > 0} - {0}),
         }
 
     write_json(data_dir / "skill_data.json", skills)
@@ -333,6 +361,10 @@ def synthesize_support_list(base_dir, master_data):
         2: "Friends",
         3: "Group",
     }
+    hint_skills = {}
+    for row in master_rows(master_data, "single_mode_hint_gain"):
+        if int(row.get("hint_gain_type") or 0) == 0 and int(row.get("hint_value_1") or 0):
+            hint_skills.setdefault(int(row.get("support_card_id") or 0), []).append(int(row["hint_value_1"]))
     supports = {}
     for row in master_rows(master_data, "support_card_data"):
         support_id = int(row.get("id") or 0)
@@ -346,6 +378,7 @@ def synthesize_support_list(base_dir, master_data):
             "name": display_name(names.get(support_id, str(support_id))),
             "rarity": rarity_map.get(int(row.get("rarity") or 0), ""),
             "type": support_type,
+            "hint_skills": sorted(set(hint_skills.get(support_id, []))),
         }
     if supports:
         write_json(data_dir / "support_list.json", supports)
@@ -585,6 +618,7 @@ def synthesize_race_map(base_dir, master_data):
             "distance": int(course.get("distance") or 0),
             "entry_fans": int(info.get("entry_fans") or 0),   # fans required to ENTER (goal-eligibility)
             "win_fans": int(info.get("win_fans") or 0),        # fans awarded for a 1st-place finish
+            "grade": int(info["race"].get("grade") or 0),      # master race.grade: 100 G1 .. 700 Pre-OP
         }
         instances.setdefault(str(race_instance_id), []).append(program_id)
         for year_offset in year_offsets_for_permission(row.get("race_permission")):
@@ -693,12 +727,16 @@ def goal_require(rank):
     return _GOAL_REQUIRE.get(rank, f"Top {rank}")
 
 
+_GRADE_LABEL = {100: "G1", 200: "G2", 300: "G3", 400: "OP", 700: "Pre-OP"}
+
+
 def synthesize_career_goals(base_dir, master_data):
     """Per-character career goal route -> data/career_goals.json, keyed by base chara_id.
 
     Each goal row (single_mode_route_race) is one of three kinds, distinguished so a fan goal
     is NEVER mis-rendered as a placement race (the historical `#0`/`Top 3000` bug):
       - condition_type == 3 -> fan-count goal   -> {kind:"fan", fans:N}
+      - condition_type == 2 -> graded-race count -> {kind:"grade_count", grade, place, count, from_turn}
       - target_type == 3    -> scenario finale  -> {kind:"finale", race:"URA Finals"}
       - otherwise           -> placement race   -> {kind:"race", program_id, race name, Top N}
     """
@@ -749,6 +787,11 @@ def synthesize_career_goals(base_dir, master_data):
         if not rows:
             continue
         goals = []
+        # Rows sharing a sort_id are ALTERNATIVES: the game picks one per career (Matikanefukukitaru's
+        # fortune: Yayoi Sho t29 / Spring Stakes t30 / Mainichi Hai t30) and lists only that row's id
+        # in chara_info.route_race_id_array. Tag them so RacePlanner._goals drops the ones not picked.
+        sorts = [int(r.get("sort_id") or 0) for r in rows if int(r.get("target_type") or 0) != 3]
+        alt_sorts = {x for x in sorts if sorts.count(x) > 1}
         for row in sorted(rows, key=lambda r: (int(r.get("turn") or 0), int(r.get("sort_id") or 0))):
             turn = int(row.get("turn") or 0)
             condition_type = int(row.get("condition_type") or 0)
@@ -756,6 +799,15 @@ def synthesize_career_goals(base_dir, master_data):
             value = int(row.get("condition_value_1") or 0)
             if condition_type == 3:
                 goals.append({"turn": turn, "kind": "fan", "fans": value, "require": f"{value:,} fans"})
+            elif condition_type == 2:
+                # "Top <value_1> in <value_2> races of grade <condition_id> or better" since the previous
+                # goal (Oguri Cap turn 60: top 3 in 2 G1s). Read as program <condition_id> it named a
+                # random race (300 = Classic Maiden Race) and Twin Turbo failed it on 2026-12-08.
+                grade, count = int(row.get("condition_id") or 0), int(row.get("condition_value_2") or 0)
+                label = _GRADE_LABEL.get(grade, f"grade {grade}")
+                goals.append({"turn": turn, "kind": "grade_count", "grade": grade, "place": value,
+                              "count": count, "from_turn": goals[-1]["turn"] if goals else 0,
+                              "race": f"{count} {label}-or-better races", "require": f"Top {value} in {count}"})
             elif target_type == 3:
                 goals.append({"turn": turn, "kind": "finale", "race": "URA Finals", "require": "WIN (1st)"})
             else:
@@ -796,6 +848,8 @@ def synthesize_career_goals(base_dir, master_data):
                         "condition_id": cond_id,
                         "require": goal_require(value),
                     })
+            if int(row.get("sort_id") or 0) in alt_sorts and int(row.get("target_type") or 0) != 3:
+                goals[-1]["route_race_id"] = int(row.get("id") or 0)
         goals_out[str(chara_id)] = {"name": chara_names.get(chara_id) or str(chara_id), "goals": goals}
 
     if goals_out:
@@ -840,6 +894,7 @@ def synthesize_legacy_jsons(base_dir, master_data):
         synthesize_support_events(base_dir, master_data),
         synthesize_succession_relation(base_dir, master_data),
         synthesize_grand_live_squares(base_dir, master_data),
+        synthesize_evolved_skills(base_dir, master_data),
     ]
 
     return {"generated": generated, "preserved": []}
@@ -885,6 +940,58 @@ def synthesize_grand_live_squares(base_dir, master_data):
     return {"file": "grand_live_squares.json", "squares": len(squares)}
 
 
+def synthesize_evolved_skills(base_dir, master_data):
+    """Evolved skills (the client's "skill upgrade") -> data/evolved_skills.json, keyed by the
+    evolved skill id: {card_id, rank, base_skill_id, base_skill_name, name, effect, conditions}.
+
+    A card's evolution at awakening level `rank` (3 or 5) replaces the skill that card unlocks at
+    that same level, so base_skill_id is the available_skill_set row with need_rank == rank. In
+    `conditions`, `num` is the slot and `sub_num` an option within it (one option per slot).
+
+    A master.mdb from before the update has no description rows: nothing is written then, so a
+    stale mdb never replaces a good file with an empty one.
+    """
+    descriptions = master_rows(master_data, "skill_upgrade_description")
+    if not descriptions:
+        return {"file": "evolved_skills.json", "skills": 0}
+    names = text_map(master_rows(master_data, "cat_47_text"))
+    effects = text_map(master_rows(master_data, "cat_48_text"))
+    condition_text = text_map(master_rows(master_data, "cat_290_text"))
+    base_by_card_rank = {
+        (int(row.get("available_skill_set_id") or 0), int(row.get("need_rank") or 0)): int(row.get("skill_id") or 0)
+        for row in master_rows(master_data, "available_skill_set")
+    }
+    conditions = {}
+    for row in master_rows(master_data, "skill_upgrade_condition"):
+        cid = int(row.get("id") or 0)
+        conditions.setdefault(int(row.get("description_id") or 0), []).append({
+            "id": cid,
+            "num": int(row.get("num") or 0),
+            "sub_num": int(row.get("sub_num") or 0),
+            "text": condition_text.get(cid, ""),
+        })
+
+    skills = {}
+    for row in descriptions:
+        skill_id = int(row.get("skill_id") or 0)
+        if not skill_id:
+            continue
+        card_id, rank = int(row.get("card_id") or 0), int(row.get("rank") or 0)
+        base = base_by_card_rank.get((card_id, rank), 0)
+        skills[str(skill_id)] = {
+            "card_id": card_id,
+            "rank": rank,
+            "base_skill_id": base,
+            "base_skill_name": names.get(base, "") if base else "",   # so no id is ever read bare
+            "name": names.get(skill_id, str(skill_id)),
+            "effect": effects.get(skill_id, ""),
+            "conditions": sorted(conditions.get(int(row.get("id") or 0), []),
+                                 key=lambda c: (c["num"], c["sub_num"], c["id"])),
+        }
+    write_json(Path(base_dir) / "data" / "evolved_skills.json", skills)
+    return {"file": "evolved_skills.json", "skills": len(skills)}
+
+
 def synthesize_succession_relation(base_dir, master_data):
     """succession_relation.json + succession_relation_member.json -- the inheritance-AFFINITY
     (compatibility) tables. The start-succession estimator uses these to compute the exact
@@ -897,7 +1004,10 @@ def synthesize_succession_relation(base_dir, master_data):
            for r in (master_data["tables"].get("succession_relation_member") or [])]
     write_json(data_dir / "succession_relation.json", rel)
     write_json(data_dir / "succession_relation_member.json", mem)
-    return {"file": "succession_relation.json", "relations": len(rel), "members": len(mem)}
+    g1 = sorted(int(r["id"]) for r in (master_data["tables"].get("single_mode_wins_saddle") or [])
+                if int(r.get("win_saddle_type") or 0) == 3)
+    write_json(data_dir / "g1_saddles.json", g1)
+    return {"file": "succession_relation.json", "relations": len(rel), "members": len(mem), "g1_saddles": len(g1)}
 
 
 def load_master_data(cursor, existing_tables):

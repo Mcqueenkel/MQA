@@ -1,6 +1,7 @@
 
 from career_bot.scenarios.mant_free_bonus import free_bonus_within
 from career_bot.core.training_brain import MASTER_CLEAT_CLIMAX_RESERVE
+from uma_api.client import is_api_error
 
 ITEM_NAMES = {
     1001: "Speed Notepad",
@@ -336,9 +337,11 @@ class MantItemManager:
         self.use_attempt_events = []
 
     def reset_scoped_failures(self):
+        # Called on the post-error RELOAD of the same turn, so failed_use_this_turn (and the turn it
+        # belongs to) is kept: clearing it re-sent the batch the server had just refused, every
+        # retry (live 2026-11-28 turn 46: the same 5-item batch 205'd 12 times and ended the run).
+        # _set_turn still clears it on the next turn.
         self.failed_exchange_this_snapshot = set()
-        self.failed_use_this_turn = set()
-        self.current_turn = None
         self.whistled_turn = None   # turn a Reset Whistle reshuffled the board (the runner re-runs items)
         self.shop_snapshot_key = None
         self.last_buy_options = []
@@ -460,7 +463,7 @@ class MantItemManager:
                 return current, instant_used + len(use_payload)
             except Exception as exc:
                 print(f"Pre-Race Item Use Error at turn {turn}: {exc}")
-                if "205" in str(exc):
+                if is_api_error(exc, 205):
                     for item in use_payload:
                         self.failed_use_this_turn.add(item["item_id"])
                 self.last_pre_race_use_result = {"result": "failed", "turn": turn, "error": str(exc), "payload": use_payload}
@@ -1059,8 +1062,9 @@ class MantItemManager:
             return self._merge_state(state, res), len(payload)
         except Exception as exc:
             print(f"Item Use Error at turn {current_turn}: {exc}")
-            if any(code in str(exc) for code in ("201", "205", "208")):
+            if is_api_error(exc, 201, 205, 208):
                 self.recover_after_use_error = True
+                before = len(self.failed_use_this_turn)
                 # A batched multi_item_use fails wholesale if ANY single item is currently
                 # invalid (e.g. a megaphone/charm that needs a training context). Don't
                 # blacklist the always-valid instant stat items + energy bundled into the same
@@ -1072,6 +1076,10 @@ class MantItemManager:
                     if self._is_instant_stat_item(nm) or nm in ENERGY_ITEMS:
                         continue
                     self.failed_use_this_turn.add(iid)
+                if len(self.failed_use_this_turn) == before:
+                    # Only "always-valid" items were left and the server still refused them: skip
+                    # the whole batch this turn rather than re-send it.
+                    self.failed_use_this_turn.update(int(i.get("item_id") or 0) for i in payload)
             self.last_use_result = {"result": "failed", "turn": current_turn, "error": str(exc), "payload": payload}
             event["result"] = self.last_use_result
             return state, 0
@@ -1249,7 +1257,7 @@ class MantItemManager:
                 unhandled_ailments.append(ailment)
 
         if unhandled_ailments and owned.get(AILMENT_CURE_ALL, 0) > 0:
-            result.append((AILMENT_CURE_ALL, 1))
+            return [(AILMENT_CURE_ALL, 1)]   # cures them all: a specific cure beside it is wasted
         return result
 
     def _energy_targets(self, chara, owned, preset):

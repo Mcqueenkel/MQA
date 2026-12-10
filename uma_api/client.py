@@ -85,6 +85,8 @@ let username = process.env.MQA_STEAM_USERNAME || "";
 let password = process.env.MQA_STEAM_PASSWORD || "";
 let appid = 3224770;
 let code = process.env.MQA_STEAM_CODE || "";
+// A saved refresh token logs in with no password and no Steam Guard code.
+let refreshToken = process.env.MQA_STEAM_REFRESH_TOKEN || "";
 
 for (let i = 0; i < args.length; i++) {
   if (args[i] === "--username") username = args[++i];
@@ -93,7 +95,7 @@ for (let i = 0; i < args.length; i++) {
   else if (args[i] === "--code") code = args[++i];
 }
 
-if (!username || !password) {
+if (!refreshToken && (!username || !password)) {
   process.stderr.write(
     "Usage: node ticket_gen.js --username X --password Y [--code Z]\\n"
   );
@@ -102,14 +104,17 @@ if (!username || !password) {
 
 const client = new SteamUser();
 
-const loginOpts = {
+const loginOpts = refreshToken ? { refreshToken: refreshToken } : {
   accountName: username,
   password: password,
 };
 
-if (code) {
+if (code && !refreshToken) {
   loginOpts.twoFactorCode = code;
 }
+
+let newRefreshToken = "";
+client.on("refreshToken", (token) => { newRefreshToken = token; });
 
 client.logOn(loginOpts);
 
@@ -139,6 +144,7 @@ client.on("loggedOn", () => {
       steam_id: client.steamID.getSteamID64(),
       session_ticket: Buffer.from(buf).toString("hex").toUpperCase(),
     };
+    if (newRefreshToken) result.refresh_token = newRefreshToken;
     process.stdout.write(JSON.stringify(result) + "\\n");
     process.stderr.write(
       "Ticket generated (" + Buffer.from(buf).length + " bytes)\\n"
@@ -230,8 +236,11 @@ def is_deterministic_205(ep):
     on end (verified: turns 1-12 of capture 20260723_070635 all show the same three squares, and the
     client claimed exactly once, at turn 12). Claiming when the board hasn't advanced is a deterministic
     'not now', so retrying just storms 205s."""
+    # spirit_use / venus_race_entry (Grandmasters) are sent on a guess about the game's state; a 205
+    # there is the same "not now", and the caller stops offering them.
     return str(ep).rsplit("/", 1)[-1] in ("continue", "multi_item_exchange", "multi_item_use",
-                                          "master_square", "gain_skills")
+                                          "master_square", "gain_skills",
+                                          "spirit_use", "venus_race_entry")
 
 def sm5(data):
     h = hashlib.md5()
@@ -506,37 +515,63 @@ def check_deps():
         # FileNotFoundError [WinError 2] even when Node is correctly installed -- run it via the shell there.
         subprocess.run(['npm', 'install', '--silent'], check=True, cwd=DIR, shell=(os.name == 'nt'))
 
+def steam_token_path():
+    """Carried identity only (a headless host): the Steam refresh token kept next to the identity
+    file, 0600, so MQA logs in again with no password or Guard code. None on a normal Windows run."""
+    path = auth_config_path() if carrying_identity() else None
+    return path.with_name("steam_refresh_token") if path else None
+
+
+def saved_steam_token():
+    path = steam_token_path()
+    try:
+        return path.read_text(encoding="utf-8").strip() if path else ""
+    except OSError:
+        return ""
+
+
 def get_ticket(u, p, c=''):
+    """Mint a Steam session ticket from the username/password (+ Guard code), or with no password
+    from the saved refresh token. A password login on a carried identity saves the new token."""
     global LAST_TICKET_GEN_RESULT
     check_deps()
+    token = '' if p else saved_steam_token()
     cmd = ['node', '-e', TICKET_GEN_JS]
     # The login rides in the child's environment, never argv: argv is world-readable
     # (/proc/<pid>/cmdline), and a TimeoutExpired message would print it.
     try:
         proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60, cwd=DIR,
                               env=dict(os.environ, MQA_STEAM_USERNAME=u, MQA_STEAM_PASSWORD=p,
-                                       MQA_STEAM_CODE=c or ''))
+                                       MQA_STEAM_CODE=c or '', MQA_STEAM_REFRESH_TOKEN=token))
     except subprocess.TimeoutExpired:
         raise Exception('Steam login timed out after 60s') from None
     LAST_TICKET_GEN_RESULT = {
-        'stdout': proc.stdout,
+        'stdout': '<redacted>' if 'refresh_token' in proc.stdout else proc.stdout,
         'stderr': proc.stderr,
         'returncode': proc.returncode,
     }
     if proc.returncode == 2:
         raise Exception('STEAM_GUARD_REQUIRED')
-        
+
     out = proc.stdout.strip()
     if not out or proc.returncode != 0:
         error_msg = proc.stderr.strip() or 'fail'
+        if token:
+            error_msg = (f"the saved Steam login was refused ({error_msg}): log in once with the "
+                         f"password and Steam Guard code to save a new one")
         raise Exception(error_msg)
-        
+
     line = out.split('\n')[-1]
     try:
         d = json.loads(line)
-        return d['steam_id'], d['session_ticket']
-    except:
-        raise Exception('bad json')
+        sid, tkt = d['steam_id'], d['session_ticket']
+    except Exception:
+        raise Exception('bad json') from None
+    if d.get('refresh_token') and steam_token_path():
+        _write_private(steam_token_path(), d['refresh_token'])
+        print(f"[steam] login saved to {steam_token_path()}: later logins need no password or Guard code",
+              flush=True)
+    return sid, tkt
 
 class UmaClient:
 
@@ -831,7 +866,8 @@ class UmaClient:
         # `call()` routes the canonical free endpoint before checking the response, so the same
         # already-completed cleanup can surface under every scenario namespace. Match the exact
         # leaf to cover those routes without silencing Unity's distinct `team_race_out` endpoint.
-        if str(ep).rsplit('/', 1)[-1] in {"race_end", "race_out"}:
+        # venus_race_*: the same cleanup for Grandmasters' own races, resumed part-way through.
+        if str(ep).rsplit('/', 1)[-1] in {"race_end", "race_out", "venus_race_end", "venus_race_out"}:
             return False
         return getattr(self, "_probe_102_depth", 0) <= 0
 
@@ -861,7 +897,8 @@ class UmaClient:
     # the probe silently skips that namespace and an already-running career of that type can never be
     # resumed (this is exactly what happened to Grand Live / 3 = single_mode_live).
     CAREER_LOAD_EP = {4: 'single_mode_free/load', 2: 'single_mode_team/load',
-                      1: 'single_mode/load', 3: 'single_mode_live/load'}
+                      1: 'single_mode/load', 3: 'single_mode_live/load',
+                      5: 'single_mode_venus/load'}
 
     @staticmethod
     def _route_ep(ep, scenario_id):
@@ -889,6 +926,11 @@ class UmaClient:
             #       master_square{square_id} and live_start{} -- see scenarios/grand_live.py)
             if scenario_id == 3:
                 return 'single_mode_live/' + leaf
+            #   scenario 5 (Grandmasters) -> single_mode_venus/*  (from the client's request classes,
+            #       1 Dec 2026 build: SingleModeVenus*Request carry the same fields as the other
+            #       namespaces. NOT yet confirmed by a capture -- see scenarios/grandmasters.py)
+            if scenario_id == 5:
+                return 'single_mode_venus/' + leaf
         return ep
 
     def call(self, ep, args=None, retry_208=6, retry_205=3, timeout=30, retry_net=7, retry_res=2,
@@ -1211,7 +1253,7 @@ class UmaClient:
         Returns True on success, False when no Steam creds are stored (captured-ticket
         logins -> caller falls back to the plain retry). Re-raises STEAM_GUARD_REQUIRED so a
         genuine 2FA prompt can fall back to manual auth; other mint failures return False."""
-        if not (self.steam_username and self.steam_password_seed):
+        if not ((self.steam_username and self.steam_password_seed) or saved_steam_token()):
             return False
         if carrying_identity():
             # One Steam login per stale-ticket spell: a mint that fails (Guard code needed, changed
@@ -1359,7 +1401,9 @@ class UmaClient:
         # id-based {target_viewer_id, target_trained_chara_id} shape is the actual slot-release. The
         # scenario-3 single-career capture shows the plain shape precisely because a single career never
         # exposes the wedge -- same trap the Unity note describes.
-        if self.current_scenario_id in (2, 3) and target_trained_chara_id:
+        # Grandmasters (5): no looped career captured yet. Its request class lists the plain fields, but
+        # so do Unity's and Grand Live's, and both of those only release the slot with the id shape.
+        if self.current_scenario_id in (2, 3, 5) and target_trained_chara_id:
             payload = {'target_viewer_id': self.viewer_id,
                        'target_trained_chara_id': int(target_trained_chara_id)}
             if is_force_delete:
@@ -1382,6 +1426,16 @@ class UmaClient:
             return self.call('single_mode_free/factor_select', {})
         return self.call('single_mode_free/factor_select',
                          {'current_turn': current_turn, 'skill_id_array': skill_id_array})
+
+    def skill_upgrade(self, card_id, skill_id, skill_level, new_skill_level):
+        """card/skill_upgrade (the client's CardSkillUpgradeRequest), outside a career. It spends items
+        (item_data_array comes back), so it is sent exactly once. Field names are from the client's
+        classes; whether this is the evolution itself or a level-up of an evolved skill is not known
+        without a capture, so nothing calls this automatically."""
+        return self.call_once('card/skill_upgrade', {
+            'card_id': int(card_id), 'skill_id': int(skill_id),
+            'skill_level': int(skill_level), 'new_skill_level': int(new_skill_level),
+        })
 
     def call_once(self, ep, args=None, timeout=30):
         """Dispatch a MUTATING call EXACTLY once -- no network, state-error, or version replay.
@@ -1431,7 +1485,9 @@ class UmaClient:
     # Grand Live that 500 leaves the career slot UNRELEASED, so the next start 102s and a loop wedges
     # (live: career_log_20260724_004649 sent MANT's 180 on a Grand Live finish -> 500 -> can't loop).
     # 3 = Grand Live, confirmed from capture 20260723_070635 (change_nickname{nickname_id: 235}).
-    SCENARIO_COMPLETION_NICKNAME = {2: 154, 4: 180, 1: 92, 3: 235}
+    # 5 = Grandmasters: all nine of its nickname rows (269-277) are conditional (win every scenario
+    # race, max an Insight Lvl...), so none is safe to send blind. Uses the generic 92 like URA.
+    SCENARIO_COMPLETION_NICKNAME = {2: 154, 4: 180, 1: 92, 3: 235, 5: 92}
 
     def change_nickname(self, trained_chara_id, nickname_id=None):
         """1.32.8 close-out final step: name the just-finished trainee. The live client calls this after
@@ -1462,11 +1518,14 @@ class UmaClient:
             return None
         return self.call_once('trained_chara/remove', {'trained_chara_id_array': ids})
 
-    def close_career(self, current_turn, trained_chara_id=None, factor_chooser=None):
+    def close_career(self, current_turn, trained_chara_id=None, factor_chooser=None, evolve_skill_ids=None):
         """Full career close-out: load -> factor_select{current_turn} -> finish -> change_nickname. This is
         what RELEASES the career slot; finish alone just 102s and the slot stays 'active' (looping
         then resumes the finished career forever). Returns the state carrying single_mode_finish_common
-        (grade + inheritance sparks). Tolerant of an already-finished career (steps 102 harmlessly)."""
+        (grade + inheritance sparks). Tolerant of an already-finished career (steps 102 harmlessly).
+        evolve_skill_ids: evolved skills to take, sent as factor_select's skill_id_array -- the game's own
+        close-out does exactly this (capture 2026-12-04: single_mode_venus/factor_select
+        {current_turn: 78, skill_id_array: [101001211]} between gain_skills and finish)."""
         def _tcid(state):
             # The new-uma id lives in trained_chara_info OR single_mode_finish_common depending on
             # which close-out call returned it (1.32.8 returns single_mode_finish_common.trained_chara_id
@@ -1516,7 +1575,15 @@ class UmaClient:
         # _pick_lottery, so the preset's spark priorities / reroll were silently ignored -- the confirm
         # reply carries the same single_mode_factor_select_common as URA's.
         try:
-            confirm_state = self.factor_select(current_turn=current_turn)
+            evolve = [int(s) for s in evolve_skill_ids or []]
+            try:
+                confirm_state = self.factor_select(current_turn=current_turn, skill_id_array=evolve or None)
+            except Exception as e:
+                # a refused evolution must never cost the close-out: retry the plain confirm once
+                if not evolve or api_error_code(e) is None:
+                    raise
+                print(f"factor_select with evolutions {evolve} refused ({e}); retrying without", flush=True)
+                confirm_state = self.factor_select(current_turn=current_turn)
             opts = ((((confirm_state or {}).get('data') or {}).get('single_mode_factor_select_common') or {})
                     .get('factor_select_info_array') or [])
             lottery_id = _pick_lottery(confirm_state, opts, lottery_id)
@@ -1624,6 +1691,10 @@ class UmaClient:
         # `pinned in EP` False for a Grand Live session, so the probe fell back to [4, 2, 1] and never
         # tried single_mode_live/load: every probe 205'd and an ALREADY-RUNNING Grand Live career could
         # not be resumed at all.
+        # Grandmasters (5) is NOT in the blind probe list: what single_mode_venus/load answers when
+        # there is no career has never been captured, so it must not decide the outcome (or add a
+        # fifth breaker error) for a scenario 1-4 session. It is probed, first, only when the session
+        # is pinned to 5 -- a process locked with --scenario gm, or a load that reported scenario 5.
         ALL = (4, 2, 1, 3)
         order = [pinned] + [s for s in ALL if s != pinned] if pinned in EP else list(ALL)
         original = self.current_scenario_id
@@ -1631,7 +1702,8 @@ class UmaClient:
         for sid in order:
             try:
                 self.current_scenario_id = sid
-                res = self.call(EP[sid], {}, timeout=20, retry_net=2, retry_205=1)
+                res = UmaClient._promote_start_common(
+                    self.call(EP[sid], {}, timeout=20, retry_net=2, retry_205=1), 'single_mode_load_common')
                 self._pin_scenario_from(res)
                 if sid != order[0]:
                     print(f"load_career: {EP[order[0]]} failed -> loaded via {EP[sid]}", flush=True)
@@ -1782,7 +1854,7 @@ class UmaClient:
             self.call('single_mode_free/start', start_payload, timeout=20, retry_net=2))
 
     @staticmethod
-    def _promote_start_common(res):
+    def _promote_start_common(res, key='single_mode_start_common'):
         """Flatten the career-start response to the shape the bot reads. A mid-July 2026 game
         update stopped duplicating the career state flat at data.* -- chara_info / home_info /
         unchecked_event_array now live ONLY inside data.single_mode_start_common (older servers
@@ -1790,7 +1862,10 @@ class UmaClient:
         promote the nested block; without this a fresh start looks like an empty turn-0 state and
         the runner idles out instantly (the zero-second "error / ended@turn0" stub careers)."""
         data = res.get('data') if isinstance(res, dict) else None
-        common = data.get('single_mode_start_common') if isinstance(data, dict) else None
+        # Also used for `load` (key single_mode_load_common): the four captured namespaces still send
+        # the state flat there too, but the Grandmasters load response class lists only the nested
+        # block, so a reply without the flat copy must not read as an empty career.
+        common = data.get(key) if isinstance(data, dict) else None
         if isinstance(common, dict) and not isinstance(data.get('chara_info'), dict):
             for k, v in common.items():
                 data.setdefault(k, v)

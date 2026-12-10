@@ -37,7 +37,7 @@ if os.name != "nt":
 
 from fastapi import FastAPI, HTTPException
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
+from pydantic import BaseModel, Field, StrictBool
 from pathlib import Path
 from typing import Optional
 import random
@@ -48,12 +48,13 @@ try:
     import frida   # only the Windows auth capture uses it
 except ImportError:
     frida = None
-from career_bot.core import master_data
+from career_bot.core import master_data, parent_pick
 from career_bot.core.presets import PresetStore
 from career_bot.runner import CareerRunner
 from career_bot.core.data_store import DataStore
-from uma_api.client import (UmaClient, StateRecoveryError, is_api_error, carrying_identity,
-                            load_auth_config, missing_carried_fields, runtime_output_root)
+from uma_api.client import (UmaClient, StateRecoveryError, is_api_error, api_error_code, carrying_identity,
+                            load_auth_config, missing_carried_fields, runtime_output_root,
+                            saved_steam_token)
 from career_bot.core.delay import GateKeeper, dna_sleep, dna_uniform, backoff_sleep, server_sleep
 from api import static_routes, ai_routes
 
@@ -102,7 +103,7 @@ preset_store = PresetStore(DIR)
 career_runner = CareerRunner(DIR)
 
 # --- Hard scenario lock -------------------------------------------------------
-# The scenario (MANT / UNITY / URA) is CHOSEN once at terminal startup (interactive prompt, or the
+# The scenario (MANT / UNITY / URA / GRAND LIVE / GRANDMASTERS) is CHOSEN once at terminal startup (interactive prompt, or the
 # optional --scenario flag) and FROZEN for the whole process, forced into every career start so a
 # running instance can never drift or silently fall back to MANT. To switch scenario, restart the
 # terminal and choose again. The web UI just SHOWS the locked scenario (GET /api/scenario) -- it is
@@ -113,16 +114,22 @@ SCENARIO_ALIASES = {
     "ura": 1,
     "grand": 3,
     "grand live": 3,
+    "gm": 5,
+    "grandmasters": 5,
+    "grandmaster": 5,
+    "grand masters": 5,
+    "venus": 5,
     "1": 1,
     "2": 2,
     "3": 3,
     "4": 4,
+    "5": 5,
 }
-SCENARIO_NAMES = {1: "URA", 2: "UNITY", 3: "GRAND LIVE", 4: "MANT"}
+SCENARIO_NAMES = {1: "URA", 2: "UNITY", 3: "GRAND LIVE", 4: "MANT", 5: "GRANDMASTERS"}
 LOCKED_SCENARIO_ID = 4  # overwritten by lock_scenario_at_startup() in __main__
 
 def lock_scenario_at_startup(scenario):
-    """Freeze LOCKED_SCENARIO_ID once, at process start, to the chosen scenario (2/4/1) or MANT (4)
+    """Freeze LOCKED_SCENARIO_ID once, at process start, to the chosen scenario (1-5) or MANT (4)
     as the default. Returns the locked id."""
     global LOCKED_SCENARIO_ID
     sid = scenario or 4
@@ -131,7 +138,7 @@ def lock_scenario_at_startup(scenario):
 
 def prompt_scenario_choice():
     """Ask, at terminal startup, which scenario to run THIS session. Returns 4 (MANT) / 2 (Unity) /
-    1 (URA) / 3 (Grand Live), or None if there is no interactive terminal (caller falls back to the
+    1 (URA) / 3 (Grand Live) / 5 (Grandmasters), or None if there is no interactive terminal (caller falls back to the
     default). Restart the app to choose again."""
     try:
         print("\n=== Choose scenario for this session (restart to change) ===", flush=True)
@@ -139,10 +146,13 @@ def prompt_scenario_choice():
         print("  [2] UNITY (Aoharu / Unity Cup)")
         print("  [3] URA   (URA Finale)")
         print("  [4] GRAND LIVE (Our Grand Concert)")
-        ans = input("Enter 1, 2, 3 or 4 (default 1 = MANT): ").strip().lower()
-        # NOTE: the menu numbers are NOT the scenario ids -- menu 3 = URA (id 1), menu 4 = Grand Live (id 3).
+        print("  [5] GRANDMASTERS (Grand Masters)")
+        ans = input("Enter 1, 2, 3, 4 or 5 (default 1 = MANT): ").strip().lower()
+        # NOTE: the menu numbers are NOT the scenario ids -- menu 3 = URA (id 1), menu 4 = Grand Live (id 3). Menu 5 = Grandmasters (id 5).
         return {"2": 2, "unity": 2, "3": 1, "ura": 1, "4": 3, "grand": 3, "grand live": 3,
-                "live": 3, "1": 4, "mant": 4, "": 4}.get(ans, 4)
+                "live": 3, "5": 5, "gm": 5, "grandmasters": 5, "grandmaster": 5, "grand masters": 5,
+                "venus": 5,
+                "1": 4, "mant": 4, "": 4}.get(ans, 4)
     except (EOFError, KeyboardInterrupt):
         return None
 
@@ -389,7 +399,8 @@ def validate_start_selection(req):
 
     parent1_cards = active_parent_cards.get(int(req.parent_id_1), [])
     parent2_cards = active_parent_cards.get(int(req.parent_id_2), [])
-    if parent1_cards and parent2_cards and int(req.card_id) in (parent1_cards[0], parent2_cards[0]):
+    if (parent1_cards and parent2_cards and int(req.card_id) in (parent1_cards[0], parent2_cards[0])
+            and not getattr(req, "auto_parents", False)):   # auto: checked again after the pick
         return "Selected direct parent is same character as trainee"
 
     return None
@@ -501,6 +512,116 @@ def _succession_affinity_point(p1_id, p2_id):
     return int(total)
 
 
+_g1_saddle_ids = None      # win_saddle ids of type 3 (G1), from data/g1_saddles.json
+
+def _succession_formula_point(trainee, p1_id, p2_id):
+    """current_succession_rank_point fitted on 77 accepted starts (2026-12-09, 3 accounts, all 5
+    scenarios): exact on 40, incl. every Grandmasters family; the rest sat -46..-40 or +7 off, i.e.
+    within the sweep's +/-10 first walk. The old affinity estimate left out the trainee's own links and
+    weighed G1 wins x1 with every other saddle, so on a fresh account the real value (312) sat above
+    the whole sweep. Formula: trainee-parent + parent-parent relation points, trainee-parent-grandparent
+    triples (none for a grandparent that IS the trainee's chara), 3 x G1 wins shared on the five
+    parent links, minus 49. None when a table or the family is missing (callers fall back)."""
+    global _g1_saddle_ids
+    if _g1_saddle_ids is None:
+        try:
+            _g1_saddle_ids = set(json.loads((base_dir / "data" / "g1_saddles.json").read_text(encoding="utf-8")))
+        except Exception:
+            _g1_saddle_ids = set()
+    p1 = active_parent_rank_points.get(int(p1_id))
+    p2 = active_parent_rank_points.get(int(p2_id))
+    members, points = _load_succession_affinity()
+    if not (trainee and p1 and p2 and members and _g1_saddle_ids):
+        return None
+
+    def chara(c):
+        return int(c.get("card_id") or 0) // 100
+
+    def rel(*charas):
+        return sum(points.get(t, 0) for t in set.intersection(*(members.get(c, set()) for c in charas)))
+
+    def g1(c):
+        return set(c.get("win_saddle_id_array") or []) & _g1_saddle_ids
+
+    t = int(trainee) // 100
+    total = rel(t, chara(p1)) + rel(t, chara(p2)) + rel(chara(p1), chara(p2))
+    shared = len(g1(p1) & g1(p2))
+    for p in (p1, p2):
+        gps = [g for g in p.get("succession_chara_array") or [] if g.get("position_id") in (10, 20)]
+        if len(gps) != 2:
+            return None
+        for g in gps:
+            if chara(g) != t:
+                total += rel(t, chara(p), chara(g))
+            shared += len(g1(p) & g1(g))
+    return total + 3 * shared - 49
+
+
+def _trainee_affinity(trainee, p1_id, p2_id):
+    """The trainee's own links to the family: trainee-parent pairs + trainee-parent-grandparent triples
+    (shared relation-group points). On 30 accepted Grandmasters values, value minus this was the same
+    for one parent pair across 15 of 23 trainee swaps, so it carries a pair's value to a new trainee."""
+    p1 = active_parent_rank_points.get(int(p1_id))
+    p2 = active_parent_rank_points.get(int(p2_id))
+    members, points = _load_succession_affinity()
+    if not p1 or not p2 or not members:
+        return None
+
+    def rel(*cards):
+        shared = set.intersection(*(members.get(int(c.get("card_id") or 0) // 100, set()) for c in cards))
+        return sum(points.get(t, 0) for t in shared)
+
+    t = {"card_id": int(trainee)}
+    total = rel(t, p1) + rel(t, p2)
+    for p in (p1, p2):
+        for g in p.get("succession_chara_array") or []:
+            if g.get("position_id") in (10, 20):
+                total += rel(t, p, g)
+    return total
+
+
+def _pair_shift_point(pair, trainee):
+    """A value accepted for these parents with ANOTHER trainee, moved by the two trainees' own links.
+    Exact on 15 of 23 live swaps (misses were 20-40 off), so a new trainee often starts first try."""
+    vid = int(getattr(active_client, "viewer_id", 0) or 0) if active_client else 0
+    mine = _trainee_affinity(trainee, *pair) if vid and trainee else None
+    if mine is None:
+        return None
+    a, b = int(pair[0]), int(pair[1])
+    for key, value in _succession_saved_values().items():
+        parts = key.split(":")
+        if (len(parts) == 4 and isinstance(value, int) and parts[0] == str(vid)
+                and {int(parts[1]), int(parts[2])} == {a, b} and int(parts[3]) != int(trainee)):
+            theirs = _trainee_affinity(int(parts[3]), *pair)
+            if theirs is not None:
+                return value - theirs + mine
+    return None
+
+
+def auto_pick_parents(req, roster):
+    """Set req's two owned parents to the best pair in the fresh roster for this trainee. Rebuilds
+    the parent caches from that roster first (they are only built at login otherwise, so a loop
+    would never see the trainees it just finished). Returns the pick, or None."""
+    global active_dashboard_data
+    parents = build_parents_from_trained_chara(roster)
+    if active_dashboard_data:
+        active_dashboard_data["parents"] = parents
+    trainee = int(req.card_id or 0)
+    # known = accepted for THIS trainee only: the old pair-only saved values belong to other trainees
+    def known(a, b):
+        key = _succession_saved_key((a, b), trainee)
+        return ((a, b, trainee) in _succession_rank_point_cache
+                or bool(key) and isinstance(_succession_saved_values().get(key), int))
+    best = parent_pick.pick(trainee, roster, _succession_affinity_point, known=known)
+    if not best:
+        return None
+    req.parent_id_1, req.parent_id_2 = best[0], best[1]
+    req.rental_viewer_id = req.rental_trained_chara_id = 0
+    print(f"[parents] auto pick for {chara_map.get(str(trainee), trainee)}: {best[0]} + {best[1]} "
+          f"(score {best[2]:.0f}: affinity {best[4]}, sparks {best[3]:.1f})", flush=True)
+    return best
+
+
 def _succession_cache_pair(req):
     """Canonical (parent_1, parent_2) key for _succession_rank_point_cache. A GUEST (rental) parent
     fills the 2nd inheritance slot, so key on its trained_chara_id -- NOT the owned parent_id_2, which
@@ -512,11 +633,16 @@ def _succession_cache_pair(req):
     return (p1, p2)
 
 
-def _succession_saved_key(pair):
+def _succession_saved_key(pair, trainee=0):
     """Key for the saved value, or None without a logged-in account: trained_chara ids are per
-    account, so the same pair on another account is a different family."""
+    account, so the same pair on another account is a different family. The value also depends on
+    the trainee (live: parents 2707+1956 accepted 178 for Bakushin, refused it for Ines Fujin), so a
+    trainee's value is saved under its own key; the old pair-only key stays readable."""
     vid = int(getattr(active_client, "viewer_id", 0) or 0) if active_client else 0
-    return f"{vid}:{int(pair[0])}:{int(pair[1])}" if vid else None
+    if not vid:
+        return None
+    base = f"{vid}:{int(pair[0])}:{int(pair[1])}"
+    return f"{base}:{int(trainee)}" if trainee else base
 
 
 def _succession_saved_values():
@@ -530,22 +656,47 @@ def _succession_saved_values():
     return _succession_saved
 
 
-def _learned_succession_point(pair):
-    """The value the server accepted for these parents before: this run, or saved by an earlier one."""
-    if pair in _succession_rank_point_cache:
-        return _succession_rank_point_cache[pair]
-    key = _succession_saved_key(pair)
-    value = _succession_saved_values().get(key) if key else None
-    return int(value) if value is not None else None
+def _learned_succession_point(pair, trainee=0):
+    """The value the server accepted for these parents (and trainee) before: this run, or saved by an
+    earlier one. Falls back to the pair-only value saved before trainees were keyed."""
+    ck = (*pair, int(trainee))
+    if ck in _succession_rank_point_cache:
+        return _succession_rank_point_cache[ck]
+    saved = _succession_saved_values()
+    for key in (_succession_saved_key(pair, trainee), _succession_saved_key(pair)):
+        value = saved.get(key) if key else None
+        if isinstance(value, int):
+            return value
+    return None
 
 
-def _remember_succession_point(pair, value):
-    _succession_rank_point_cache[pair] = int(value)
-    key = _succession_saved_key(pair)
+def _refused_succession_points(pair, trainee):
+    """Values the server refused (102) for these parents and trainee: the sweep skips them next time."""
+    key = _succession_saved_key(pair, trainee)
+    return set(_succession_saved_values().get(f"{key}:refused") or []) if key else set()
+
+
+def _remember_refused_succession_point(pair, trainee, value):
+    key = _succession_saved_key(pair, trainee)
+    if not key:
+        return
+    saved = _succession_saved_values()
+    saved[f"{key}:refused"] = sorted(set(saved.get(f"{key}:refused") or []) | {int(value)})
+    _write_succession_points(saved)
+
+
+def _remember_succession_point(pair, value, trainee=0):
+    _succession_rank_point_cache[(*pair, int(trainee))] = int(value)
+    key = _succession_saved_key(pair, trainee)
     if not key:
         return
     saved = _succession_saved_values()
     saved[key] = int(value)
+    saved.pop(f"{key}:refused", None)
+    _write_succession_points(saved)
+
+
+def _write_succession_points(saved):
     try:
         path = runtime_output_root() / "succession_points.json"
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -571,22 +722,34 @@ def selected_succession_rank_point(req):
     # (its data is cached by normalize_guest_parents), else the owned parent_id_2.
     pair = _succession_cache_pair(req)
     p1, p2 = pair
-    learned = _learned_succession_point(pair)
+    trainee = int(getattr(req, "card_id", 0) or 0)
+    learned = _learned_succession_point(pair, trainee)
     if learned is not None:
         return learned
+    formula = _succession_formula_point(trainee, p1, p2)
+    if formula is not None:
+        return formula
+    shifted = _pair_shift_point(pair, trainee)
+    if shifted is not None:
+        return shifted
     affinity = _succession_affinity_point(p1, p2)
     if affinity is not None:
         return affinity
     return parent_rank_point(p1) + parent_rank_point(p2)
 
 
-def _succession_sweep_candidates(est, held, span=40, held_span=20):
+def _succession_sweep_candidates(est, held, span=40, held_span=20, up_span=80, up_first=False):
     """Ordered current_succession_rank_point values to try when start 102s on a wrong succession point.
 
     The estimate is now the inheritance-affinity value: exact for 104 of 145 accepted starts in the
     captures and otherwise off by -7..+24 (all within span), so walk outward from it first. The
     account's HELD succession points (item 75) and 0 date from the old rank_score estimate (seen live:
     estimate 335 while the account held 53); no accepted value was ever near either, so they go last.
+    The trainee adds a part the estimate leaves out, always upward on Grandmasters (2026-12-04:
+    Curren Chan +12, Ines Fujin up to +37, Special Week +40 on the same parents; Taiki Shuttle beyond
+    +40), so after the +/-span walk it keeps climbing to est + up_span before the old fallbacks.
+    up_first (Grandmasters): all 30 accepted values on 2026-12-09 sat 5..80 ABOVE the estimate, so climb
+    to est + up_span first and only then walk below: ~31 tries at the median instead of ~62.
     Non-negative, de-duplicated, estimate first."""
     seeds, seen = [], set()
 
@@ -597,9 +760,13 @@ def _succession_sweep_candidates(est, held, span=40, held_span=20):
             seeds.append(v)
 
     add(est)
+    for n in range(1, (up_span + 1) if up_first else 1):
+        add(est + n)
     for n in range(1, span + 1):
         add(est + n)
         add(est - n)
+    for n in range(span + 1, up_span + 1):
+        add(est + n)
     add(held)
     add(0)
     for n in range(1, held_span + 1):
@@ -915,6 +1082,15 @@ class LoginRequest(BaseModel):
 class DeleteCareerRequest(BaseModel):
     current_turn: int = 0
 
+class EvolvedSkillUpgradeRequest(BaseModel):
+    # The four fields of the game's card/skill_upgrade request, plus an explicit go-ahead.
+    # Ids and levels are positive 32-bit ints in the real client: nothing else is ever sent on.
+    card_id: int = Field(gt=0, lt=2**31, strict=True)
+    skill_id: int = Field(gt=0, lt=2**31, strict=True)
+    skill_level: int = Field(gt=0, lt=2**31, strict=True)
+    new_skill_level: int = Field(gt=0, lt=2**31, strict=True)
+    confirm: StrictBool = False      # a real JSON true, not "yes" or 1
+
 class DeleteTraineesRequest(BaseModel):
     # Finished trainees (trained_chara_id) the user picked to permanently release.
     trained_chara_ids: list[int] = []
@@ -955,6 +1131,9 @@ class RunCareerRequest(BaseModel):
     parent_id_2: int = 0
     rental_viewer_id: int = 0          # borrowed GUEST parent -> rental slot (0/0 = owned-only)
     rental_trained_chara_id: int = 0
+    # Pick both parents from the fresh roster before every start (career_bot/core/parent_pick.py);
+    # parent_id_* and rental_* are then ignored.
+    auto_parents: bool = False
     scenario_id: int = 0
     deck_id: int = 1
     use_tp: int = 30
@@ -1019,7 +1198,31 @@ async def get_turn_delay_settings():
 
 @app.post("/api/settings/turn-delay")
 async def set_turn_delay_settings(req: ApiDelayRequest):
-    return set_turn_delay(req.min, req.max, req.disabled)
+    out = set_turn_delay(req.min, req.max, req.disabled)
+    path = turn_delay_path()
+    if path:
+        path.write_text(json.dumps({"min": out["restore_min"], "max": out["restore_max"],
+                                    "disabled": out["disabled"]}), encoding="utf-8")
+    return out
+
+
+def turn_delay_path():
+    """Carried identity only: the career minutes + NO CD switch, kept across restarts."""
+    return runtime_output_root() / "turn_delay.json" if carrying_identity() else None
+
+
+def load_turn_delay():
+    path = turn_delay_path()
+    try:
+        saved = json.loads(path.read_text(encoding="utf-8")) if path and path.exists() else None
+    except (OSError, ValueError) as e:
+        print(f"[delay] ignoring unreadable {path} ({e})", flush=True)
+        return
+    if saved:
+        set_turn_delay(saved["min"], saved["max"])                     # the saved minutes first
+        out = set_turn_delay(saved["min"], saved["max"], saved["disabled"])
+        print(f"[delay] career {out['restore_min']}-{out['restore_max']} min, "
+              f"NO CD {'on' if out['disabled'] else 'off'} (from {path})", flush=True)
 
 # --- Scenario shower (read-only) ------------------------------------------------
 # The scenario is CHOSEN at terminal startup and FROZEN (see lock_scenario_at_startup). The web UI
@@ -1077,7 +1280,7 @@ async def get_events(cards: str = ""):
     overrides = _read_json_file(ov_path)
     db = reference_data.event_outcomes()
     # Observed per-choice outcomes the bot has recorded while playing (stat deltas).
-    choice_obs = _read_json_file(base_dir / "uma_runtime" / "event_choice_outcomes.json")
+    choice_obs = _read_json_file(base_dir / "uma_runtime" / "event_option_outcomes.json")
     merged = {}
     for sid in set(seen.keys()) | set(db.keys()):
         s = seen.get(sid) or {}
@@ -1419,8 +1622,22 @@ def _close_terminal_slot(career_result):
     return True
 
 
+ROSTER_FULL_RELEASE = 50
+_roster_release_pending = False   # set by a 2511 release, cleared by the next successful start
+
+
+def newest_releasable_trainees(roster, protected, n=ROSTER_FULL_RELEASE):
+    """The n most recently created trainees that are safe to release: not locked, not a borrowed
+    guest's copy (use_type 1) and not in `protected` (the next start's parents)."""
+    ok = [c for c in roster
+          if int(c.get('trained_chara_id') or 0) and int(c.get('trained_chara_id')) not in protected
+          and int(c.get('is_locked') or 0) != 1 and int(c.get('use_type') or 0) != 1]
+    ok.sort(key=lambda c: (str(c.get('create_time') or ''), int(c['trained_chara_id'])), reverse=True)
+    return [int(c['trained_chara_id']) for c in ok[:n]]
+
+
 def start_career_from_request(req):
-    global active_account, active_dashboard_data, active_start_state
+    global active_account, active_dashboard_data, active_start_state, _roster_release_pending
     if not active_client:
         return {"success": False, "detail": "Not logged in"}
 
@@ -1480,6 +1697,14 @@ def start_career_from_request(req):
         return {"success": False,
                 "detail": f"Could not refresh live account state before starting: {exc}"}
 
+    if getattr(req, "auto_parents", False) and not _load_index_has_career(data):
+        picked = auto_pick_parents(req, data.get('trained_chara') or [])
+        if not picked:
+            return {"success": False, "detail": "Auto parents: fewer than 2 usable parents in the roster"}
+        selection_error = validate_start_selection(req)
+        if selection_error:
+            return {"success": False, "detail": selection_error}
+
     # Cheap pre-check: if the just-refreshed live state already shows a career in progress,
     # resume it instead of attempting a start that is guaranteed to 205 (the start path's 205
     # recovery is the backstop when read_info doesn't carry the career flag).
@@ -1505,6 +1730,15 @@ def start_career_from_request(req):
                     pass
         except Exception:
             pass
+
+    # Deck slot 0 = a resumed in-game career whose cards match no saved deck (run_career's resume
+    # branch). Unity starts with it were refused 115 of 115 times (live 2026-11-12: a 10-run loop's 2nd
+    # start, then a succession sweep into 208s). Checked before the TP refill so nothing is spent.
+    if not int(req.deck_id or 0):
+        return {"success": False, "fatal_start": True,
+                "detail": ("The last career's cards are not saved in any deck slot, so there is no deck "
+                           "to start the next career from. Save them as a deck in-game, or pick a deck "
+                           "in SETUP, then run again.")}
 
     if not active_start_state.get('tp_info'):
         return {"success": False, "detail": "Missing live TP state; login again before starting career"}
@@ -1674,6 +1908,32 @@ def start_career_from_request(req):
     try:
         result = active_client.start_career(**start_kwargs)
     except Exception as e:
+        # 2511 on start = the trainee roster is full (live 2026-11-26, after 49 looped careers).
+        # Release the newest unprotected trainees ONCE and retry; a second 2511 before any start
+        # succeeds means the release didn't help, so stop instead of releasing more.
+        if is_api_error(e, 2511):
+            if _roster_release_pending:
+                return {"success": False, "fatal_start": True,
+                        "detail": ("Start still returns 2511 after releasing trainees, so it is not the "
+                                   "roster being full. Nothing more was released.")}
+            ids = newest_releasable_trainees(data.get('trained_chara') or [],
+                                             {int(req.parent_id_1 or 0), int(_owned_p2 or 0)})
+            if not ids:
+                return {"success": False, "fatal_start": True,
+                        "detail": "Start returned 2511 (roster full?) and no unlocked trainee can be released."}
+            print(f"start_career: 2511 (roster full) -> releasing the {len(ids)} newest unlocked "
+                  f"trainees and retrying once", flush=True)
+            _roster_release_pending = True   # before the call: a failed response may still have released
+            active_client.remove_trained_chara(ids)
+            server_sleep(3.0, 5.0)
+            try:
+                result = active_client.start_career(**start_kwargs)
+            except Exception as retry_exc:
+                return {"success": False, "fatal_start": is_api_error(retry_exc, 2511),
+                        "detail": f"Released {len(ids)} trainees after 2511; the retry failed ({retry_exc})"}
+            _roster_release_pending = False
+            _sync_decks_after_start()
+            return {"success": True, "result": result}
         # 102 on start = a career already occupies the slot -- usually a FINISHED career the game
         # client hasn't reconciled (common after a resource-version patch desync). Try one proper
         # close-out (factor_select + finish) and retry; if it still won't release, stop with a clear,
@@ -1774,6 +2034,21 @@ def start_career_from_request(req):
                 print(f"start_career: post-finish wait-retry still 102/failed ({str(wait_exc)[:80]}) "
                       f"-> succession sweep", flush=True)
 
+            # Grandmasters starts are swept like the rest since 2026-12-02: its start request was accepted
+            # on 50+ live careers, and a new trainee + parents 102'd only on the succession point (the
+            # affinity estimate leaves out a trainee-dependent part: Ines Fujin needed +24..+37 on parents
+            # Bakushin took exactly, so a new trainee's first start sweeps once and the value is saved).
+
+            # A GUEST parent start that 102s is not swept: since 2026-10-27 every one (219 starts, 2026-10-29
+            # and 2026-11-12) was refused for every value tried, 0-1078, and each sweep's ~40 refusals set
+            # off 208 (busy) storms. (In July two guest starts were accepted after 2 and 40 tries.)
+            # ponytail: stop outright; bring back a short guest sweep if guest starts ever work again.
+            if _rental_vid and _rental_tcid:
+                return {"success": False, "fatal_start": True,
+                        "detail": (f"The server refused the start with guest parent {_rental_tcid} (102). "
+                                   f"Pick 2 owned parents in SETUP, or start the guest career in-game "
+                                   f"and let MQA resume it.")}
+
             # No active career (load also 102s), so current_succession_rank_point is wrong: the game
             # computes it from the parents and grandparents, and our affinity estimate misses some
             # families. The server rejects a wrong value with a harmless 102 (no career starts), so SWEEP
@@ -1798,8 +2073,27 @@ def start_career_from_request(req):
             est = int(fresh_kwargs.get("succession_rank_point") or 0)
             held = int(active_start_state.get("succession_rank_point") or 0)  # item 75: pts the account holds
             tried = set()
-            queue = list(_succession_sweep_candidates(est, held))
+            # Values refused for these parents + trainee in earlier sweeps are not sent again, so a
+            # sweep cut short by 208s carries on where it stopped next time.
+            trainee = int(getattr(req, "card_id", 0) or 0)
+            refused = _refused_succession_points(pair, trainee)
+            # est may be a pair-shifted guess (_pair_shift_point): it goes first, but the walk starts
+            # from the plain affinity estimate, which every accepted Grandmasters value sat above.
+            # The fitted formula's misses all fell within +/-10, so walk that band first; the old
+            # affinity walk (and its Grandmasters climb) stays as the fallback behind it.
+            formula = _succession_formula_point(trainee, *pair)
+            near = [] if formula is None else [formula + d for n in range(1, 11) for d in (n, -n)]
+            base = _succession_affinity_point(*pair)
+            base = est if base is None else base
+            up_first = int(getattr(req, "scenario_id", 0) or 0) == 5
+            queue = [v for v in [est] + ([formula] if formula is not None else []) + near
+                     + _succession_sweep_candidates(base, held, up_first=up_first)
+                     if v not in refused]
+            if refused:
+                print(f"start_career: skipping {len(refused)} values refused before for parents {pair} "
+                      f"+ trainee {trainee}", flush=True)
             busy = {}
+            trip_seen_at_start = bool(getattr(active_client, "circuit_trip_seen", False))
             while queue:
                 val = queue.pop(0)
                 if val in tried:
@@ -1807,6 +2101,14 @@ def start_career_from_request(req):
                 if _exiting:
                     print("start_career: MQA is shutting down -> succession sweep stopped", flush=True)
                     break
+                # The breaker tripped on this sweep's 208s: stop instead of sweeping on after each
+                # 5-minute cooldown (live 2026-11-13: three trips in 13 minutes, 17 values never tested).
+                if getattr(active_client, "circuit_trip_seen", False) and not trip_seen_at_start:
+                    print("start_career: auto-backoff tripped during the succession sweep -> stopped", flush=True)
+                    return {"success": False, "fatal_start": True,
+                            "detail": (f"The server kept answering 208 (slow down) to the start, so MQA "
+                                       f"stopped trying after {len(tried)} values. Wait a while before "
+                                       f"running again.")}
                 tried.add(val)
                 try:
                     k = dict(fresh_kwargs)
@@ -1823,7 +2125,7 @@ def start_career_from_request(req):
                             result = active_client.start_career(**k)
                         finally:
                             active_client._sweep_start_no_retry_208 = False
-                    _remember_succession_point(pair, val)
+                    _remember_succession_point(pair, val, trainee)
                     if val != est:
                         print(f"start_career: OK with current_succession_rank_point={val} "
                               f"(estimate {est}, held {held}) -> cached for parents {pair}", flush=True)
@@ -1843,12 +2145,15 @@ def start_career_from_request(req):
                         busy[val] = busy.get(val, 0) + 1
                         if busy[val] < 3:
                             queue.append(val)
-                        server_sleep(1.5, 3.0)
+                        server_sleep(8.0, 12.0)
                         continue
                     if not is_api_error(se, 102):
                         print(f"start_career: succession sweep stopped on non-102 ({se})", flush=True)
                         break
-                    server_sleep(0.25, 0.45)  # gentle pacing so the sweep never floods the server
+                    _remember_refused_succession_point(pair, trainee, val)
+                    # 3-5 s apart: at 0.25-0.45 s the server answered about 1 start in 4 with 208
+                    # (live 2026-11-13) and the breaker cut the sweep off after ~13 values.
+                    server_sleep(3.0, 5.0)
             return {"success": False, "fatal_start": True,
                     "detail": (f"start still 102s after a succession sweep (estimate {est}, held {held}, "
                                f"tried {len(tried)} values). Send the new [102-diag] so the exact value "
@@ -1912,6 +2217,7 @@ def start_career_from_request(req):
                 return {"success": False, "fatal_start": True,
                         "detail": "Still error 205 (stale session) after a fresh re-login -- your auth is likely stale, or the game's resource version updated. Log in again / re-capture auth (update the game first if it just patched), then start."}
             raise
+    _roster_release_pending = False
     _sync_decks_after_start()
     return {"success": True, "result": result}
 
@@ -1973,7 +2279,7 @@ def api_delete_steam_credential():
 
 @app.post("/api/login")
 async def login(req: LoginRequest):
-    from uma_api.client import UmaClient, get_ticket
+    from uma_api.client import UmaClient, get_ticket, saved_steam_token
     from career_bot.core.delay import GateKeeper
     global active_client, active_account, active_dashboard_data, active_start_state, active_parent_cards, active_parent_rank_points, pending_game_auth_config, raw_load_index_response, active_selection
     try:
@@ -2028,7 +2334,7 @@ async def login(req: LoginRequest):
             tkt = str(cfg.get('steam_session_ticket'))
             used_captured = True
             print('Using captured in-game Steam ticket (no manual Steam login needed)', flush=True)
-        elif has_form_creds:
+        elif has_form_creds or saved_steam_token():
             sid, tkt = get_ticket(req.username, req.password, req.code)
         else:
             raise Exception('No Steam ticket available -- re-capture with "auth" first, or enter Steam credentials')
@@ -2445,6 +2751,29 @@ def manage_career_loop(req, preset, initial_result):
         if not started_ok:
             break
 
+def autostart_path():
+    """Carried identity only: the endless run to start again after a restart (crash, reboot, update)."""
+    return runtime_output_root() / "autostart_run.json" if carrying_identity() else None
+
+
+def remember_autostart(req):
+    path = autostart_path()
+    if path:
+        path.write_text(json.dumps(req.model_dump()), encoding="utf-8")
+
+
+def forget_autostart():
+    path = autostart_path()
+    if path:
+        path.unlink(missing_ok=True)
+
+
+def _loop_then_forget(*args):
+    manage_career_loop(*args)
+    if not _exiting:   # Stop, or the loop gave up: a restart must not start it again
+        forget_autostart()
+
+
 # One career start at a time: run_career awaits worker threads before the runner/loop flags its guard
 # checks are set, so a second Run (another tab, the Discord remote) could slip past that guard and run
 # two starts on one client -- interleaved requests and a double TP-recovery spend.
@@ -2559,8 +2888,10 @@ async def run_career(req: RunCareerRequest):
         looping = int(req.run_count or 0) != 1
         if looping:
             backend_loop_stop = False
-            backend_loop_thread = threading.Thread(target=manage_career_loop, args=(req, preset, result), daemon=True)
+            backend_loop_thread = threading.Thread(target=_loop_then_forget, args=(req, preset, result), daemon=True)
             backend_loop_thread.start()
+            if not int(req.run_count or 0):
+                remember_autostart(req)
             dna_sleep(0.5, 0.5)
         else:
             career_runner.set_loop_info(1, 1)
@@ -2902,6 +3233,90 @@ async def delete_trainees(req: DeleteTraineesRequest):
         return {"success": False, "detail": str(e)}
 
 
+@app.get("/api/evolved_skills")
+def get_evolved_skills():
+    """Evolved skills (master.mdb skill_upgrade_*) of the cards this account owns, with each card's
+    awakening level so the caller can tell which ranks are open."""
+    if not active_client:
+        return {"success": False, "detail": "Not logged in"}
+    evolved = reference_data.evolved_skills() or {}
+    if not evolved:
+        return {"success": True, "skills": [], "detail": (
+            "No evolved-skill data. Update the game and restart MQA so master data regenerates.")}
+    # load/index on the client a running career is using would break its session sequence.
+    if career_runner.snapshot().get("running") or (backend_loop_thread and backend_loop_thread.is_alive()):
+        return {"success": False, "detail": "Stop the run first"}
+    try:
+        load_result = active_client.call('load/index', {'adid': ''})
+        d = load_result.get('data', {}) or {}
+        owned = {str(c.get('card_id', c.get('id', ''))): c for c in (d.get('card_list') or [])}
+        skills = []
+        for esid, info in evolved.items():
+            cid = str(info.get('card_id', ''))
+            card = owned.get(cid)
+            if card is None:
+                continue
+            rank = int(info.get('rank') or 0)
+            # 'talent_level' is the awakening level by the client's field name; not seen in a capture.
+            try:
+                awakening = int(card.get('talent_level'))
+            except (TypeError, ValueError):
+                awakening = None
+            base_id = info.get('base_skill_id')
+            skills.append({
+                "evolved_skill_id": int(esid),
+                "name": info.get('name') or "",
+                "effect": info.get('effect') or "",
+                "card_id": int(cid),
+                "card_name": chara_map.get(cid, f"Unknown ({cid})"),
+                "rank": rank,
+                "base_skill_id": base_id,
+                "base_skill_name": skill_entry_name(skill_data.get(str(base_id))) or "",
+                "conditions": info.get('conditions') or [],
+                "awakening_level": awakening,
+                "unlocked_rank": None if awakening is None else awakening >= rank,
+            })
+        return {"success": True, "skills": skills}
+    except Exception as e:
+        return {"success": False, "detail": str(e)}
+
+
+_skill_upgrade_lock = threading.Lock()   # one item-spending upgrade at a time
+
+
+@app.post("/api/evolved_skills/upgrade")
+def upgrade_evolved_skill(req: EvolvedSkillUpgradeRequest):
+    """Send the game's card/skill_upgrade for one card skill. It spends items, so it needs
+    confirm=true and is sent exactly once: never retried, whatever comes back."""
+    if not active_client:
+        return {"success": False, "detail": "Not logged in"}
+    if (career_runner.snapshot().get("running") or (backend_loop_thread and backend_loop_thread.is_alive())
+            or _run_career_lock.locked()):   # locked = a career start is in progress
+        return {"success": False, "detail": "Cannot upgrade a skill while the career runner is active. Stop it first."}
+    if not req.confirm:
+        return {"success": False, "detail": (
+            "Not sent. This spends items, and the request is built from the client's field names only: "
+            "it is unverified against the live server. Send confirm=true to go ahead.")}
+    # This handler runs in the threadpool, so a double click would otherwise spend twice.
+    if not _skill_upgrade_lock.acquire(blocking=False):
+        return {"success": False, "detail": "An upgrade is already in progress"}
+    try:
+        res = active_client.skill_upgrade(card_id=req.card_id, skill_id=req.skill_id,
+                                          skill_level=req.skill_level, new_skill_level=req.new_skill_level)
+        data = (res or {}).get('data') or {}
+        if isinstance(data.get('data'), dict):   # some responses nest the payload twice
+            data = data['data']
+        return {"success": True, "card_data": data.get('card_data'),
+                "item_data_array": data.get('item_data_array')}
+    except Exception as e:
+        detail = str(e)
+        if api_error_code(e) is None:   # no result code = no server answer: the spend may have landed
+            detail += " -- outcome unknown: check the card and items in-game before sending again."
+        return {"success": False, "detail": detail}
+    finally:
+        _skill_upgrade_lock.release()
+
+
 # ====================== DEBUG ======================
 @app.get("/api/debug/start_state")
 async def get_start_state():
@@ -3177,6 +3592,26 @@ def startup_auth_ready():
     return refresh_auth_before_serving()
 
 
+def auto_login():
+    """Carried identity + a saved Steam login: log in by itself at startup, so a restart (crash,
+    reboot, update) needs no password or Guard code typed in."""
+    res = asyncio.run(login(LoginRequest()))
+    print("[auth] auto-login with the saved Steam login: " + (
+        "ok" if res.get("success") else f"FAILED ({res.get('detail') or res}) -- log in from the web UI"),
+        flush=True)
+    path = autostart_path()
+    if not (res.get("success") and path and path.exists()):
+        return
+    try:
+        req = RunCareerRequest(**json.loads(path.read_text(encoding="utf-8")))
+    except Exception as e:
+        print(f"[auth] auto-start skipped: unreadable {path} ({e})", flush=True)
+        return
+    out = asyncio.run(run_career(req))
+    print(f"[auth] auto-start of preset '{req.preset_name}' (runs forever): " + (
+        "ok" if out.get("success") else f"FAILED ({out.get('detail')})"), flush=True)
+
+
 def stop_runs_for_exit(timeout_sec=30):
     """uvicorn returned (Ctrl+C, or SIGTERM from a systemd stop): stop the loop and the runner and wait
     for them, so the process exits between API calls instead of killing a daemon thread mid-request.
@@ -3210,7 +3645,7 @@ def parse_cli_args(argv):
     port = None
     account = os.environ.get("SWEEPY_ACCOUNT") or None
     reauth = False
-    # --scenario mant|unity|ura|4|2|1 -> hard-locks the scenario for this process. SWEEPY_SCENARIO does
+    # --scenario mant|unity|ura|grand|gm (or an id 1-5) -> hard-locks the scenario for this process. SWEEPY_SCENARIO does
     # the same for a service with no terminal to prompt on; the flag wins.
     scenario = SCENARIO_ALIASES.get(str(os.environ.get("SWEEPY_SCENARIO") or "").strip().lower())
     args = list(argv)
@@ -3271,5 +3706,13 @@ if __name__ == "__main__":
         raise SystemExit(1)
 
     print(f"Access the Web UI at: http://127.0.0.1:{port}", flush=True)
+    load_turn_delay()   # before the auto-started run reads it
+    if carrying_identity() and saved_steam_token():
+        threading.Thread(target=auto_login, name="auto-login", daemon=True).start()
+    # The 127.0.0.1 bind alone does not stop DNS rebinding (a web page whose hostname re-resolves to
+    # loopback, then drives /api/* as same-origin). Such a request carries the page's own Host.
+    # Added here, not at app creation, because the tests' TestClient sends Host "testserver".
+    from starlette.middleware.trustedhost import TrustedHostMiddleware
+    app.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost"])
     uvicorn.run(app, host="127.0.0.1", port=port, log_level="error", interface="asgi3")
     stop_runs_for_exit()

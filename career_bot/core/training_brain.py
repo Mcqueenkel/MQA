@@ -286,6 +286,21 @@ class BaseTrainingStrategy(ScenarioStrategy):
                 self._fan_raced = turn   # only ONE fan race per career (Asahi OR Hopeful, not both)
                 return Decision("race", {"program_id": fan_program_id, "current_turn": chara.get("turn", 0), "_strategy": self},
                                 "fan goal -> " + self.race_planner.label(fan_program_id))
+            # Graded-race count goal ("top 3 in 3 G3-or-better races"): race the best one on offer
+            # until it's met, like a goal race. Not as a 3rd race in a row unless time is short.
+            count_turns = getattr(self, "_count_goal_turns", None)
+            if count_turns is None:
+                count_turns = self._count_goal_turns = set()
+            counter = getattr(self.race_planner, "count_goal", None)
+            goal, need = counter(state, count_turns) if callable(counter) else (None, 0)
+            count_pid = self.race_planner.count_goal_program(state, goal) if goal else 0
+            if count_pid and (self._consecutive_races_before(turn) < self.OPTIONAL_RACE_MAX_STREAK
+                              or int(goal["turn"]) - turn <= 2 * need):
+                self._raced_turns.add(turn)
+                count_turns.add(turn)
+                return Decision("race", {"program_id": count_pid, "current_turn": chara.get("turn", 0), "_strategy": self},
+                                f"goal: {goal['race']} ({goal['require']}, {need} to go) -> "
+                                + self.race_planner.label(count_pid))
             # Goal-ENTRY guard: a later goal race can need more fans to ENTER than the trainee has, and
             # training earns none -- a live career died sitting on 11,196 fans for 7 turns against a
             # 12,000 gate (Champions Cup), then failed. Fires only on a real deficit, only near that
@@ -1220,6 +1235,36 @@ class BaseTrainingStrategy(ScenarioStrategy):
         total = sum(merged.values())
         return {s: round(w / total, 4) for s, w in merged.items()} if total > 0 else {}
 
+    # Mejiro Ramonu decks (SkillBuyer.speed_skill_need): through turn 42, while the deck still owns
+    # fewer than its 5 speed skills, a hint from a card that teaches speed skills is worth extra --
+    # each speed skill is +4% Training Effectiveness on Ramonu's trainings for the rest of the career,
+    # and a hinted skill is the one the buyer can take (and cheaper). SPEED_HINT_VALUE ~ 20 stat points
+    # for a card whose hints are all speed skills, scaled by that card's speed share of its hints.
+    SPEED_HINT_UNTIL_TURN = 42
+    SPEED_HINT_VALUE = 0.2
+
+    def _speed_hint_bonus(self, hint_partners, chara, turn):
+        if not hint_partners or turn > self.SPEED_HINT_UNTIL_TURN:
+            return 0.0
+        buyer = getattr(self, "_speed_buyer", None)
+        if buyer is None:
+            if not self.race_planner:
+                return 0.0
+            from career_bot.core.skills import SkillBuyer
+            buyer = self._speed_buyer = SkillBuyer(self.race_planner.base_dir,
+                                                   data_store=getattr(self.race_planner, "data_store", None))
+        if not buyer.speed_skill_need(chara)[1]:
+            return 0.0
+        cards = {int(c.get("position") or 0): str(c.get("support_card_id") or "")
+                 for c in (chara or {}).get("support_card_array") or []}
+        supports = buyer.data_store.support_list() or {}
+        bonus = 0.0
+        for pid in hint_partners:
+            skills = (supports.get(cards.get(pid, "")) or {}).get("hint_skills") or []
+            if skills:
+                bonus += self.SPEED_HINT_VALUE * sum(s in buyer.speed_skill_ids for s in skills) / len(skills)
+        return bonus
+
     def _hint_bonus(self, hint_count, turn, w_hint, preset):
         """Reward a training that shows a skill hint (the red '!' on a support): scaled by how many
         partners hint (capped at 4). PRIORITISED BEFORE SENIOR -- a hint discounts the skill's SP cost
@@ -1498,6 +1543,7 @@ class BaseTrainingStrategy(ScenarioStrategy):
                 rainbow_unlock_score += unlock_base * proximity * time_decay
         # Skill-hint ('!') reward -- important BEFORE Senior, then dropped (see _hint_bonus).
         score += self._hint_bonus(hint_count, turn, w_hint, preset)
+        score += self._speed_hint_bonus(hints & set(partners), chara, turn)
         for item in command.get("params_inc_dec_info_array") or []:
             value = float(item.get("value") or 0)
             if item.get("target_type") == 10:
@@ -1689,9 +1735,13 @@ class BaseTrainingStrategy(ScenarioStrategy):
     # tracks that need little Stamina. Wit trainings score x WIT_FOCUS; Stamina trainings score
     # x STAMINA_FOCUS once Stamina covers what the career-goal races need (RacePlanner.stamina_need:
     # 300 for a sprinter, up to 500 for a Tenno Sho Spring stayer), so a stayer still gets its Stamina.
+    # 1.3 at first; eased to 1.15 on 2026-10-31: in 4 Bakushin Grand Live careers at 1.3 the ones with
+    # 17-19 Wit trainings scored 17.2k-18.8k and the 13-14 ones 20.4k-20.9k (less Speed/Power).
     # ponytail: code-only constants; make them preset keys if one preset needs its own values.
-    WIT_FOCUS = 1.3
+    WIT_FOCUS = 1.15
     STAMINA_FOCUS = 0.7
+    # A flat Stamina need in place of the goal races' (None = use RacePlanner.stamina_need). URA sets 350.
+    STAMINA_NEED = None
 
     def _stat_focus(self, idx, chara):
         """Score multiplier for the training on stat `idx` (0..4) under the Wit-over-Stamina rule."""
@@ -1700,7 +1750,8 @@ class BaseTrainingStrategy(ScenarioStrategy):
         if idx == 1:
             planner = getattr(self, "race_planner", None)
             try:
-                need = int(planner.stamina_need(chara)) if hasattr(planner, "stamina_need") else 0
+                need = (int(self.STAMINA_NEED) if self.STAMINA_NEED is not None else
+                        int(planner.stamina_need(chara)) if hasattr(planner, "stamina_need") else 0)
             except Exception:
                 need = 0
             if int((chara or {}).get("stamina") or 0) >= need:
@@ -2263,4 +2314,4 @@ class BaseTrainingStrategy(ScenarioStrategy):
     def choose_from_event(self, event, current_turn, chara=None):
         if self.event_manager:
             return self.event_manager.choose(event, chara=chara, preset=self._preset)
-        return 1
+        return 0            # first option (positions are 0-based; runner._wire_choice numbers it)

@@ -75,6 +75,7 @@ def test_hard_reset_canonical_load_endpoint_routes_by_scenario():
         (2, "single_mode_team/load"),
         (3, "single_mode_live/load"),
         (4, "single_mode_free/load"),
+        (5, "single_mode_venus/load"),
     ]
     for scenario_id, expected in routes:
         assert UmaClient._route_ep("single_mode_free/load", scenario_id) == expected

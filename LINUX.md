@@ -18,14 +18,11 @@ on disk there: it is captured fresh at every start.
 Use Linux only when both of these are true:
 
 - the laptop can't stay on for a long batch, and
-- you have an always-on Linux machine **on your home network** (Ubuntu 24.04 or Debian 12, x86-64),
-  using the same internet connection the account normally plays from.
+- you have an always-on Linux machine (at home or a VPS; Ubuntu 24.04 or Debian 12, x86-64).
 
 Don't use it:
 
-- just to control MQA remotely while the laptop is on: `discord_remote.py` already does that;
-- on a VPS, a cloud server or behind a VPN. The carried identity says "this Windows PC on this home
-  network", and requests from a datacenter IP contradict it.
+- just to control MQA remotely while the laptop is on: `discord_remote.py` already does that.
 
 What is different from Windows:
 
@@ -33,7 +30,8 @@ What is different from Windows:
   Treat that file like a password: see "The identity file is a password" below.
 - Logging in uses your **Steam username and password**: `steam-user` mints a ticket on the Linux box
   instead of reusing the ticket captured from the game. Steam sees a login from a new device and,
-  if Steam Guard is on, asks for a code.
+  if Steam Guard is on, asks for a code. That first login saves Steam's refresh token in
+  `~/.mqa/steam_refresh_token` (0600), and later logins use it: no password, no Guard code.
 - This mode has only been tested in a simulated Linux on Windows (unit tests plus a faked-Linux
   boot), never on a real Linux machine. Watch the first career in the log.
 
@@ -44,8 +42,8 @@ What is different from Windows:
    error 391 means this rule was broken.
 2. **One account at a time.** One Linux MQA, one identity file. All your in-game accounts share
    one Steam account, so never run Linux on one while Windows plays another.
-3. **Home network only.** No VPS. Don't expose port 1616 or ssh to the internet. The web UI only
-   listens on 127.0.0.1; reach it through `ssh -L`.
+3. **Never expose port 1616 to the internet.** The web UI only listens on 127.0.0.1; reach it
+   through `ssh -L`. On a VPS, log in with an SSH key and turn off root password login.
 
 ## The identity file is a password
 
@@ -59,6 +57,9 @@ What is different from Windows:
   only as private as its folder, and your profile folder is private to you. Turn on BitLocker on
   the PC, and full-disk encryption on the Linux box if you can.
 - Once it is on Linux, delete the Windows copy and leave `UMA_AUTH_CONFIG` unset (section 3).
+- `~/.mqa/steam_refresh_token` logs in to your Steam account without the password or Guard code.
+  Guard it the same way. To revoke it, deauthorize devices in Steam's security settings, then
+  delete the file.
 - The web UI has no login of its own: any user or program on the Linux box can reach 127.0.0.1:1616
   and drive MQA. Give MQA its own Linux user, better its own box, that nobody else uses.
 
@@ -105,7 +106,7 @@ nano ~/.config/systemd/user/mqa.service
 systemctl --user daemon-reload
 ```
 
-In `mqa.service`, set `--scenario` on the `ExecStart=` line (`mant`, `unity`, `ura` or `grand`). To
+In `mqa.service`, set `--scenario` on the `ExecStart=` line (`mant`, `unity`, `ura`, `grand` or `gm`). To
 get log timestamps in the Windows PC's time zone, uncomment `#Environment=TZ=` and set that zone. In
 `~/.config/mqa/mqa.env`, `UMA_CARRY_IDENTITY=1` is all you need. It must be exactly `1`: `true` or
 `yes` count as off. Don't start anything yet.
@@ -257,14 +258,19 @@ Then:
 You can close the tunnel and the laptop afterwards; the run carries on. If `ssh -L` says the port is
 already in use, Windows MQA is running: stop it (rule 1).
 
-MQA's saved login can't keep the password on a headless box, because there is no OS keyring there.
-Type it at each login. MQA keeps it in memory only, so it can re-mint the Steam ticket once on a 394.
-After a successful login MQA rewrites `~/.mqa/auth_config.json` with the identity that just worked.
+The password stays in memory only and is never saved. What the first login saves is Steam's
+refresh token, in `~/.mqa/steam_refresh_token`: later logins, and the one ticket re-mint on a 394,
+use it with no password and no Guard code. After a successful login MQA rewrites
+`~/.mqa/auth_config.json` with the identity that just worked.
 
-**After any restart** (crash auto-restart, reboot, `restart`), MQA comes up logged out. Log in
-again through the tunnel; Discord can't log in for you. A career already in progress resumes as it
-is. A fresh career needs the trainee, deck, friend and parents picked again, because MQA keeps that
-selection in memory only.
+**After any restart** (crash auto-restart, reboot, `restart`), MQA logs itself back in with the
+saved token (`[auth] auto-login with the saved Steam login: ok`). A run started with runs = 0
+(forever) then starts again by itself with the same preset, team and settings
+(`[auth] auto-start of preset ...: ok`), from `~/mqa/uma_runtime/autostart_run.json`. A career in
+progress resumes. Stop, or the loop giving up on an error, deletes that file, so a run you stopped
+stays stopped; start it again through the tunnel. The NO CD switch and CAREER (MIN) are kept
+across restarts as well (`~/mqa/uma_runtime/turn_delay.json`, log line `[delay] ...`). If the log says `auto-login ... FAILED`, log in
+once with the password and Guard code to save a new token.
 
 ### Discord remote (optional)
 
@@ -284,7 +290,7 @@ systemctl --user start mqa-discord
 |---|---|
 | `systemctl --user status mqa mqa-discord` | Is it running? |
 | `systemctl --user stop mqa` | Stops MQA and mqa-discord. MQA finishes the API call in flight, then exits (within about 30 s). Careers are resumable. |
-| `systemctl --user restart mqa` | Restarts MQA; log in again afterwards |
+| `systemctl --user restart mqa` | Restarts MQA; it logs itself back in |
 | `journalctl --user -u mqa -f` | Follow the log |
 | `journalctl --user -u mqa --since "1 hour ago"` | Recent log |
 | `journalctl --user -u mqa-discord -n 50` | Discord remote log |
@@ -336,7 +342,8 @@ Windows invalidates it, and Linux then gets 1055 or 709. Make the account you wa
 active, export again, and copy the file. To run a different account on Linux, do the same; it is
 still one account at a time.
 
-**Updating MQA on Linux:**
+**Updating MQA on Linux** (a box installed by pushing from the PC, as in README section B, has no
+`git pull` source: update it with README section G instead):
 
 ```bash
 systemctl --user stop mqa
@@ -370,7 +377,7 @@ shows as `709 on <endpoint>`.
 | 214 | Resource version (`res_ver`) out of date | MQA adopts the server's value once by itself. If it keeps failing, do the game-update steps in section 6. |
 | 217 | Session sequence out of sync | MQA resyncs: it resumes the active career or retries the start once. If it repeats, run `systemctl --user restart mqa`, log in, and resume. |
 | 391 | Another login took the Steam session, almost always the game or Windows MQA starting somewhere | Close it there. MQA doesn't fight over the session on a 391, on purpose. Then log in again on Linux. |
-| 394 | Steam ticket is stale | MQA mints one new ticket from the login you typed and retries (`[steam] re-minted ...`). If your account uses Steam Guard codes, an unattended mint can't get past Guard (`[steam] could not re-mint ...`) and the run stops. Log in again with a fresh code, then resume. |
+| 394 | Steam ticket is stale | MQA mints one new ticket from the saved Steam login and retries (`[steam] re-minted ...`), no Guard code needed. If that fails (`[steam] could not re-mint ...`) the run stops: log in again with the password and a fresh code, then resume. |
 | 709 | `viewer_id`/`auth_key` don't match the live account | The identity belongs to an in-game account that isn't the active one (a switch or data transfer on Windows). Export again from the right account. |
 | 1055 | `viewer_id` mismatch after an in-game account switch | Same fix as 709. |
 | `... missing or incomplete (lacks device_id, ...)`, then exit | The file didn't come from an export, or it is old or partial (`lacks screen_h`: an export from before MQA carried it) | Export again on Windows (section 2) and copy it (section 3). |
@@ -393,10 +400,12 @@ shows as `709 on <endpoint>`.
 |---|---|---|
 | `UMA_CARRY_IDENTITY` | unset (off; anything but `1` is off, `true` and `yes` too) | `1`: start from the identity file, with no game and no Frida. Required off Windows. It also allows one mid-run Steam-ticket re-mint on 394 (never on 391); the login's own single re-mint on a 394 is not gated by it and runs on Windows too. A re-login also reads the file. |
 | `UMA_AUTH_CONFIG` | `~/.mqa/auth_config.json` when carrying | The identity file. Set it on Windows for the export. Refused inside the MQA folder or OneDrive, and for any path starting with `\\` (UNC or `\\?\`). A relative path resolves against MQA's working directory (`~/mqa` under the service), so it is refused too: use an absolute or `~/` path. |
-| `SWEEPY_SCENARIO` | unset | `mant`, `unity`, `ura` or `grand`, or a scenario id: `4` = MANT, `2` = Unity, `1` = URA, `3` = Grand Live. These are not the startup-menu numbers (there `1` = MANT). Used only when there is no `--scenario` (the flag wins). |
+| `SWEEPY_SCENARIO` | unset | `mant`, `unity`, `ura`, `grand` or `gm`, or a scenario id: `4` = MANT, `2` = Unity, `1` = URA, `3` = Grand Live, `5` = Grandmasters. These are not the startup-menu numbers (there `1` = MANT). Used only when there is no `--scenario` (the flag wins). |
 | `SWEEPY_PORT` | `1616` | Web UI port. The address is always 127.0.0.1. |
 | `SWEEPY_ACCOUNT` | unset | Account label for logs and Discord (same as `--account`). |
 | `UMA_APP_VER` / `UMA_RES_VER` | from the file | Stopgap version override after a game update. |
+| `UMA_NO_CAREER_LOG` | unset (logs written) | `1`: a career that finishes cleanly writes no `bot_logs/career_log_*.json`; one that errors or is stopped still does, for diagnosis. Each is ~2.5 MB and they are never pruned, so a forever run fills a small disk in weeks. Discord notices, `career_history.json` and AI learning are unaffected. |
+| `UMA_NO_API_LIBRARY` | unset (recorded) | Any value: stop recording every request in `uma_runtime/api_library/` (capped, but up to ~1 GB). |
 | `UMA_RUNTIME_DIR` | `~/mqa/uma_runtime` | Leave unset: some state always stays in `~/mqa/uma_runtime`, so moving the rest splits it. |
 | `MQA_STEAM_USERNAME`, `MQA_STEAM_PASSWORD`, `MQA_STEAM_CODE` | internal | Set by MQA only in the Steam-login child process (`node`), instead of putting the login on its command line. Never set them yourself. |
 

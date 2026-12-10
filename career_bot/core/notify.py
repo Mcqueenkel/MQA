@@ -377,7 +377,7 @@ def _targets_str(forecast):
 
 
 # scenario_id -> display name shown in the finished-career embed title.
-SCENARIO_LABELS = {1: "URA Finale", 2: "Aoharu / Unity Cup", 3: "Grand Live", 4: "Trackblazer"}
+SCENARIO_LABELS = {1: "URA Finale", 2: "Aoharu / Unity Cup", 3: "Grand Live", 4: "Trackblazer", 5: "Grandmasters"}
 
 
 def _build_embed(summary):

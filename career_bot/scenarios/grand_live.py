@@ -67,8 +67,20 @@ class GrandLiveStrategy(BaseTrainingStrategy):
     def _rest_alternative(self, training, chara, preset, turn):
         """Grand Live: on a would-rest turn, train a safe Wit instead of burning a dead 0-stat turn.
         Policy + the energy-trap guard live in the shared base (_wit_rest_alternative).
-        Toggles: grand_live_wit_over_rest / grand_live_wit_rest_max / wit_rest_skip_ratio."""
-        return self._wit_rest_alternative(training, chara, preset, turn, "grand_live")
+        Toggles: grand_live_wit_over_rest / grand_live_wit_rest_max / wit_rest_skip_ratio.
+        A fairly good Wit (a rainbow, or 2+ deck cards on it) also beats the rest when a stronger board
+        sits elsewhere: that guard (wit_rest_skip_ratio) blocked 284 of 348 rests in 38 careers
+        (2026-10-20..11-14), most of them with Wit at 0% failure, 9-17 stats and +5 energy."""
+        alt = self._wit_rest_alternative(training, chara, preset, turn, "grand_live")
+        p = preset or {}
+        if alt is not None or not p.get("grand_live_wit_over_rest", True):
+            return alt
+        cap = int(p.get("grand_live_wit_rest_max", 10))
+        wit = next((c for c in training or [] if TRAINING_COMMANDS.get(int(c.get("command_id") or 0)) == 4
+                    and int(c.get("failure_rate") or 0) < cap), None)
+        if wit and (self._rainbow_count(wit, chara) or self._bondable_count(wit, chara) >= 2):
+            return wit
+        return None
 
     # Like URA/Unity, Grand Live runs its fixed career-goal route: the goals ARE the schedule, so no
     # optional/free racing unless the user explicitly opts in with use_race_schedule.
@@ -242,9 +254,30 @@ class GrandLiveStrategy(BaseTrainingStrategy):
         if bonus and idx is not None:
             w = float((preset or {}).get("grand_live_bonus_weight", self.TRAINING_BONUS_WEIGHT))
             base += bonus.get(idx + 1, 0.0) * w          # target_type is the 1-based stat index
-        # (3) performance points toward the song the shop is waiting on
-        base += self._song_points_score(command, data)
+        # (3) performance points toward the song the shop is waiting on, (4) every point (squares cost them)
+        base += self._song_points_score(command, data) + self._points_score(command, data)
         return base
+
+    # Score per performance point of any kind (0.01 = 1 stat point). Every square is bought with these,
+    # and in 6 Bakushin careers (2026-10-31) the ones that earned 1,150-1,210 points bought 67-70 squares
+    # and the 977-point one 52. Points over a type's max (200) are wasted and earn nothing.
+    # 0.03 (was 0.01), same as SONG_POINT_WEIGHT: in 38 careers (2026-10-20..11-14) songs held tracked
+    # score at rho +0.81 and the best runs spent ~1,900 points vs ~1,200, but at 0.01 a training's ~20
+    # points (0.2) never decided a board next to one deck card (1.5).
+    POINT_WEIGHT = 0.03
+
+    def _points_score(self, command, data):
+        lds = (data or {}).get("live_data_set") or {}
+        perf = lds.get("live_performance_info") or {}
+        cid = int((command or {}).get("command_id") or 0)
+        row = next((c for c in lds.get("command_info_array") or [] if int(c.get("command_id") or 0) == cid), {})
+        total = 0
+        for p in row.get("performance_inc_dec_info_array") or []:
+            key = self.PERFORMANCE_TYPES.get(int(p.get("performance_type") or 0))
+            if key:
+                room = int(perf.get("max_" + key) or 200) - int(perf.get(key) or 0)
+                total += max(0, min(int(p.get("value") or 0), room))
+        return total * self.POINT_WEIGHT
 
     # live_data_set.command_info_array[].performance_inc_dec_info_array performance_type -> the
     # live_performance_info key (checked against live deltas: 2 -> passion, 3 -> vocal).

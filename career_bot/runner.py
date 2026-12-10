@@ -15,9 +15,10 @@ from career_bot.core.training_brain import GROUP_OUTING_COMMAND_ID  # noqa: E402
 from career_bot.scenarios.ura import UraStrategy
 from career_bot.scenarios.unity import UnityStrategy, UnityScenario
 from career_bot.scenarios.grand_live import GrandLiveStrategy
+from career_bot.scenarios.grandmasters import GrandmastersStrategy, target_goddess as _gm_target
 from career_bot.core.presets import resolve_running_style
 from career_bot.core.races import RacePlanner
-from career_bot.core.skills import SkillBuyer
+from career_bot.core.skills import SkillBuyer, skill_upgrade_progress
 from career_bot.core.data_store import DataStore
 from career_bot.scenarios.mant_items import MantItemManager, ITEM_NAMES, SHOP_ITEM_COSTS, DISPLAY_TO_ID, display_to_slug
 
@@ -26,7 +27,7 @@ from career_bot.core.report import (new_report, add_event, add_api_call, add_dec
                                     write_report, set_error, capture_career_identity, add_race, get_turn)
 from career_bot.core.delay import dna_sleep, dna_gauss, backoff_sleep, use_dna
 from career_bot.core import notify
-from career_bot.core import ai_learn
+from career_bot.core import ai_learn, value_model
 from uma_api.client import CIRCUIT_COOLDOWN_STOP as COOLDOWN_STOP, StateRecoveryError, is_api_error
 
 
@@ -51,6 +52,8 @@ STRATEGIES = {
                            # Master Square claiming and the Concert (live_start) are all wired and have
                            # completed real careers. See grand_live.py.
     4: MantStrategy,  # MANT / Trackblazer ("TS Climax")
+    5: GrandmastersStrategy,  # Grandmasters: single_mode_venus/*, wired from the client's class names
+                              # only -- no captured career yet. See grandmasters.py.
 }
 
 
@@ -167,6 +170,26 @@ class CareerRunner:
                     "commands": [[c.get("command_type"), c.get("command_id"), c.get("is_enable")]
                                  for c in ((d.get("home_info") or {}).get("command_info_array") or [])],
                     "race_condition": [r.get("program_id") for r in (d.get("race_condition_array") or [])],
+                }
+            # Grandmasters is wired without a capture, so the log has to carry what one would show:
+            # above all the playing_state the game parks on for a scenario race.
+            if int(self.status.get("scenario_id") or 0) == 5:
+                vds = d.get("venus_data_set") or {}
+                row["venus"] = {
+                    "playing_state": chara.get("playing_state"),
+                    "turn_field": chara.get("turn"),
+                    "spirits": [[s.get("spirit_num"), s.get("spirit_id"), s.get("effect_group_id")]
+                                for s in (vds.get("spirit_info_array") or [])],
+                    "active_effects": vds.get("venus_spirit_active_effect_info_array") or [],
+                    "levels": vds.get("venus_chara_info_array") or [],
+                    "command_spirits": vds.get("venus_chara_command_info_array") or [],
+                    "race_condition": vds.get("venus_race_condition"),
+                    "race_history": vds.get("venus_race_history_array") or [],
+                    "race_entered": bool(vds.get("race_start_info")),
+                    "target_goddess": _gm_target(vds, int(chara.get("turn") or 0)),
+                    "unchecked_events": [e.get("event_id") for e in (d.get("unchecked_event_array") or [])],
+                    "commands": [[c.get("command_type"), c.get("command_id"), c.get("is_enable")]
+                                 for c in ((d.get("home_info") or {}).get("command_info_array") or [])],
                 }
         if data:
             row.update(data)
@@ -337,6 +360,80 @@ class CareerRunner:
             state = self._keep_race_board(state, prev_state)
         return state
 
+    # --- Grandmasters (scenario 5) ----------------------------------------------------------------
+    def _venus_call(self, client, strategy, decision, prev_state=None):
+        """Run one Grandmasters-only action and return the refreshed state.
+
+          venus_spirit_use -> spirit_use {current_turn}
+          venus_race       -> venus_race_entry {current_turn} -> venus_race_start {is_short, current_turn}
+                              -> venus_race_end {current_turn} -> venus_race_out {current_turn}
+
+        Written on single_mode_free/* and routed to single_mode_venus/* like every career call.
+        Request fields are the client's own; nothing here has been checked against a capture.
+        """
+        turn = int((decision.payload or {}).get("current_turn") or 0)
+        marker = getattr(strategy, "mark_decision_handled", None)
+        if decision.action == "venus_spirit_use":
+            self._log("venus_spirit_use", turn, "use the ready Wisdom")
+            res = client.call("single_mode_free/spirit_use", {"current_turn": turn}, retry_205=1) or {}
+            if callable(marker):
+                marker(decision, accepted=True)
+            # The reply is chara_info + home_info + venus_data_set only: keep the turn's race board
+            # and everything else from the state it was sent on.
+            return self._drain_events(client, strategy, self._merge_state(prev_state, res))
+
+        if self._race_guard_tripped(turn):
+            return prev_state
+        entered = bool((decision.payload or {}).get("entered"))
+        self._log("venus_race", turn, "resume scenario race" if entered else "enter scenario race")
+        res, ran = {}, not entered      # an accepted entry counts as the race having run
+        if not entered:
+            # A refusal here means there is no scenario race to run: let it reach the caller.
+            res = client.call("single_mode_free/venus_race_entry", {"current_turn": turn}, retry_205=1) or {}
+        if callable(marker):
+            marker(decision, accepted=True)
+        steps = (("venus_race_start", {"is_short": 1, "current_turn": turn}),
+                 ("venus_race_end", {"current_turn": turn}),
+                 ("venus_race_out", {"current_turn": turn}))
+        for leaf, args in steps:
+            try:
+                try:
+                    res = client.call("single_mode_free/" + leaf, args, retry_205=1) or {}
+                except Exception as exc:
+                    # Turn 24 live: after the turn's training the game shows race_start_info at
+                    # ps 12 without having entered the race, so venus_race_start 102s until
+                    # venus_race_entry is sent. Try the entry once: refused means the start really
+                    # was done already (a mid-race resume), accepted means start now, for real.
+                    if not (entered and not ran and leaf == "venus_race_start" and is_api_error(exc, 102)):
+                        raise
+                    try:
+                        client.call("single_mode_free/venus_race_entry", {"current_turn": turn}, retry_205=1)
+                    except Exception:
+                        raise exc from None
+                    self._log("venus_race", turn, "start refused (102) until entered: entered it")
+                    entered = False     # a fresh entry: later 102s are real refusals
+                    res = client.call("single_mode_free/" + leaf, args, retry_205=1) or {}
+                ran = True
+            except Exception as exc:
+                # On a race resumed part-way through, 102 = this step already happened. On a race
+                # just entered it is a real refusal (102 is also the answer to a bad request).
+                if not (entered and is_api_error(exc, 102)):
+                    raise
+                self._log("venus_race_step_done", turn, f"{leaf} already done (102)")
+        # ponytail: no clock retry on a lost scenario race (venus_race_continue's continue_type and
+        # where the result is reported are unknown). Add it once a capture shows a loss.
+        history = ((res.get("data") or {}).get("venus_data_set") or {}).get("venus_race_history_array") or []
+        rank = int((history[-1] or {}).get("result_rank") or 0) if history else 0
+        if ran:
+            self._log("race_rank", turn, f"scenario race rank {rank or 'unknown'}")
+        if ran and getattr(self, "report", None) is not None:
+            add_race(self.report, {"turn": turn, "program_id": 0, "race": "Grandmasters scenario race",
+                                   "reason": decision.reason, "ranks": [rank], "final_rank": rank,
+                                   "clocks": 0, "goal": None, "goal_met": None})
+        # venus_race_out answers without home_info, so reload for the next turn's board.
+        self._drain_events(client, strategy, res)
+        return self._fresh_career_state(client, strategy)
+
     def _is_ts_climax_scenario(self):
         """The TS-Climax races (turns 74/76/78) exist ONLY in MANT/Trackblazer (scenario 4). For
         Unity/URA/Grand Live, turns 74/76/78 are ordinary senior turns -- capturing 'climax gains'
@@ -442,6 +539,7 @@ class CareerRunner:
         # at-risk warning. Reset per career so a loop run re-logs the new trainee's goals.
         self._goal_schedule_logged = False
         self._goal_logged_turn = None
+        self._evolved_seen = None     # last evolved-skill progress printed (None = nothing yet)
         self._team_race_fails = 0
         # Per-career state for the race retry guard (see _race_guard_tripped).
         self._race_attempt_turn = None
@@ -704,6 +802,26 @@ class CareerRunner:
                             state = self._fresh_career_state(client, strategy)
                             continue
                         raise
+                elif decision.action in ("venus_spirit_use", "venus_race"):
+                    # Grandmasters (scenario 5) only.
+                    try:
+                        state = self._venus_call(client, strategy, decision, prev_state=state)
+                    except Exception as exc:
+                        # 102 / 205 = the game won't take it now. Mark it tried so the strategy
+                        # doesn't offer it again this turn.
+                        refused = is_api_error(exc, 102, 205)
+                        if not (refused or _is_desync(exc)):
+                            raise
+                        # A failed Wisdom use is never repeated, whatever the failure. A race is
+                        # dropped only on a refusal; _race_guard_tripped bounds its other retries.
+                        if refused or decision.action == "venus_spirit_use":
+                            marker = getattr(strategy, "mark_decision_handled", None)
+                            if callable(marker):
+                                marker(decision)
+                            self._log("venus_skip", int((decision.payload or {}).get("current_turn") or 0),
+                                      f"{decision.action} failed -> skipping: {str(exc)[:80]}")
+                        state = self._fresh_career_state(client, strategy)
+                        continue
                 elif decision.action == "command":
                     self._log("command_exec", decision.payload["current_turn"], f"{decision.payload.get('command_type')}:{decision.payload.get('command_id')}:{decision.payload.get('command_group_id')}")
                     self._record_action(decision, chara)
@@ -759,7 +877,7 @@ class CareerRunner:
                         state = self._recover_blocked_state(client, strategy, state)
                         data = state.get("data") or {}
                         chara = data.get("chara_info") or {}
-                        if self._blocked_playing_state(chara):
+                        if self._blocked_playing_state(chara, strict=True):
                             self._mark(last_action=f"blocked state {chara.get('playing_state')}")
                             break
                         continue
@@ -767,6 +885,13 @@ class CareerRunner:
 
                     self._record_action(decision, chara)
                     state = self._buy_before_goal(client, state, preset, decision.payload)
+                    if (self._scenario_id(preset) == 5
+                            and int(decision.payload.get("current_turn") or 0) >= 78):
+                        # Grandmasters finale: no hint turn is left, so the end-of-career skills
+                        # go in before the race instead of after it (50/50 careers raced it with
+                        # only the unique skill). The finish dump still spends what races add.
+                        state = self._drain_events(client, strategy, state, limit=50)
+                        state = self._buy_skills(client, state, preset, True)
                     state = self._race(client, state, preset, decision.payload)
                 elif decision.action == "race_progress":
 
@@ -801,7 +926,8 @@ class CareerRunner:
                     # intermittent because sometimes the events were already gone). Drain before the buy.
                     # Scenario 3 only -- MANT/URA/Unity keep their proven buy-then-drain order; _drain_events
                     # no-ops when nothing is queued.
-                    if int(self.status.get("scenario_id") or 0) == 3:
+                    # Grandmasters (5) is unverified; draining first is the order that can't 205.
+                    if int(self.status.get("scenario_id") or 0) in (3, 5):
                         state = self._drain_events(client, strategy, state, limit=50)
 
                     state = self._buy_skills(client, state, preset, True)
@@ -834,10 +960,15 @@ class CareerRunner:
                     # never releases the slot, so the loop resumes the finished career forever. The
                     # returned state carries single_mode_finish_common (grade + sparks) from the
                     # confirm factor_select, which fixes the old rank_unknown/no-sparks gap too.
+                    evolve_ids = self.skill_buyer.ready_evolutions(final_chara)
+                    if evolve_ids:
+                        self._log("evolve_skills", decision.payload["current_turn"],
+                                  ", ".join(self.skill_buyer.skill_names.get(s, str(s)) for s in evolve_ids))
                     try:
                         finish_state = client.close_career(current_turn=decision.payload["current_turn"],
                                                            trained_chara_id=_finish_tcid,
-                                                           factor_chooser=self._spark_factor_chooser(client, preset))
+                                                           factor_chooser=self._spark_factor_chooser(client, preset),
+                                                           evolve_skill_ids=evolve_ids)
                         if finish_state:
                             state = finish_state
                     except Exception as e:
@@ -911,10 +1042,19 @@ class CareerRunner:
                     self.report["summary"] = self._career_summary(outcome)
                 except Exception as e:
                     print(f"career summary build failed: {e}", flush=True)
+                if getattr(strategy, "_vm_key", None):
+                    self.report["value_model"] = {
+                        "key": strategy._vm_key,
+                        "active": getattr(strategy, "_vm_model", None) is not None,
+                        "swaps": [v for _, v in sorted((getattr(strategy, "_vm_swaps", None) or {}).items())]}
                 try:
-                    root_trace_dir = runtime_output_root(self.base_dir) / "bot_logs"
-                    out = write_report(self.report, root_trace_dir)
-                    print(f"career report written: {out}", flush=True)
+                    # UMA_NO_CAREER_LOG=1 (small VPS disk): a clean finish writes no career_log; error/stop reports still do.
+                    if os.environ.get("UMA_NO_CAREER_LOG") and self.status["finished"]:
+                        print("career report skipped (UMA_NO_CAREER_LOG)", flush=True)
+                    else:
+                        root_trace_dir = runtime_output_root(self.base_dir) / "bot_logs"
+                        out = write_report(self.report, root_trace_dir)
+                        print(f"career report written: {out}", flush=True)
                 except Exception as e:
                     print(f"failed to write report: {e}", flush=True)
                 try:
@@ -939,6 +1079,19 @@ class CareerRunner:
                         ai_learn.train(self.base_dir)
                     except Exception as exc:
                         print(f"ai learn record/train failed: {exc}", flush=True)
+                    # Learned value model (Grandmasters): store this career's boards, refit, re-check.
+                    try:
+                        rows = getattr(strategy, "_vm_rows", None)
+                        if (hasattr(strategy, "VM_FROM_TURN") and outcome == "completed"
+                                and rows and getattr(strategy, "_vm_key", None)):
+                            fs = (self.report.get("summary") or {}).get("final_stats") or {}
+                            ordered = [rows[t] for t in sorted(rows)]
+                            value_model.finish_career(
+                                self.base_dir, strategy._vm_key, ordered,
+                                [int(fs.get(s) or 0) for s in value_model.STATS], ordered[-1]["c"],
+                                strategy.VM_FROM_TURN, strategy.VM_MARGIN, strategy.VM_MAX_SWAPS)
+                    except Exception as exc:
+                        print(f"value model refit failed: {exc}", flush=True)
                     # Record this career into the all-time history FIRST (works with or
                     # without a webhook), then attach the resulting total ranking
                     # (placement + top list) so the finished embed can show it.
@@ -1314,7 +1467,7 @@ class CareerRunner:
         if risk:
             self._log("goal_risk", turn, risk)
 
-    def _blocked_playing_state(self, chara):
+    def _blocked_playing_state(self, chara, strict=False):
         playing_state = int((chara or {}).get("playing_state") or 1)
         allowed = {1, 2, 3, 4, 5}
         # A Team/Unity career parks on the Unity Cup race day in playing_state 7 (auto-fill /
@@ -1331,6 +1484,11 @@ class CareerRunner:
         # perfectly recoverable career during relog/resume.
         if int(self.status.get("scenario_id") or 0) == 3:
             allowed = allowed | {10}
+        # Grandmasters' scenario-race screen state is not known yet (no capture). Let any state past
+        # the minigame's 6 through: GrandmastersStrategy treats it as the scenario race, once per turn.
+        # strict = a command was just refused there, so the strategy had its try: back to blocked.
+        if int(self.status.get("scenario_id") or 0) == 5 and playing_state >= 7 and not strict:
+            return False
         return playing_state not in allowed
 
     def _recover_blocked_state(self, client, strategy, state):
@@ -1363,11 +1521,35 @@ class CareerRunner:
             return state
         return state
 
+    def _log_evolved_progress(self, chara):
+        """Console + UI log line per evolved-skill condition, only when its count changes. A career
+        the server reports none for says so once, so silence never means "not checked"."""
+        progress = skill_upgrade_progress(chara)
+        seen = getattr(self, "_evolved_seen", None)
+        now = {p["condition_id"]: (p["current"], p["total"]) for p in progress}
+        if now == seen:
+            return
+        self._evolved_seen = now
+        turn = int(chara.get("turn") or 0)
+        if not progress:
+            lines = ["no progress reported by the server"]
+        else:
+            names = {int(c["id"]): f"{skill['name']}: {c['text']}"
+                     for skill in self.data_store.evolved_skills().values()
+                     for c in skill.get("conditions") or []}
+            lines = [f"{names.get(p['condition_id'], 'condition ' + str(p['condition_id']))} "
+                     f"[{p['current']}/{p['total']}{' DONE' if p['done'] else ''}]"
+                     for p in progress if (seen or {}).get(p["condition_id"]) != now[p["condition_id"]]]
+        for line in lines:
+            self._log("evolved_skill", turn, line)
+            print(f"[evolved skill] t{turn} {line}", flush=True)
+
     def _debug_turn(self, state, preset):
         data = state.get("data") or {}
         chara = data.get("chara_info") or {}
         free = data.get("free_data_set") or {}
         self.skill_buyer.preview(state, preset)
+        self._log_evolved_progress(chara)
         self._debug("turn", state, {
             "server_command_board": self._debug_command_board(data),
             # Bond table the scorer reads (chara_info.evaluation_info_array keyed by target_id --
@@ -1388,6 +1570,9 @@ class CareerRunner:
             # level}) -- every field of it is already in skill_rows_enriched as group_id/tip_rarity/
             # hint_level. That saving is what pays for the richer board above.
             "server_owned_skill_raw": chara.get("skill_array") or [],
+            # Evolved-skill condition progress ({condition_id, current, total, done});
+            # data/evolved_skills.json names the conditions.
+            "skill_upgrade": skill_upgrade_progress(chara),
             "skill_rows_enriched": self._debug_skill_options(state, preset),
             "bot_skill_candidates": list(self.skill_buyer.last_candidates),
             "bot_skill_selected": list(self.skill_buyer.last_selected),
@@ -1661,26 +1846,27 @@ class CareerRunner:
         if event:
             # Pass the pre-event chara so the chooser can be need-aware (pick energy/mood
             # recovery options exactly when the trainee is low on them).
-            choice = strategy.choose_from_event(event, current_turn, chara=before_chara)
-            # force=True: this branch is only reached for events that OFFER choices, so even a chooser
-            # default of 0 must be snapped to a valid offered reward index (else check_event 205s).
-            choice = self._reward_choice(client, data["event_id"], event.get("chara_id", 0), choice, current_turn, force=True)
-            self._log("event_choice", current_turn, f"{data.get('event_id')} -> {choice}")
+            # The chooser returns a 0-based POSITION; the wire wants that option's own number.
+            pos = strategy.choose_from_event(event, current_turn, chara=before_chara)
+            wire = self._wire_choice(event, pos)
+            # force=True: this branch is only reached for events that OFFER choices, so the pick is
+            # checked against the offered reward numbers (URA only; else check_event 205s).
+            wire = self._reward_choice(client, data["event_id"], event.get("chara_id", 0), wire, current_turn, force=True)
+            choices = (event.get("event_contents_info") or {}).get("choice_array") or []
+            pos = self._choice_position(choices, wire)      # where a URA snap moved the pick
+            self._log("event_choice", current_turn, f"{data.get('event_id')} -> option {pos + 1} (sent {wire})")
             result = client.check_event(
                 event_id=data["event_id"],
                 chara_id=event.get("chara_id", 0),
-                choice_number=choice,
+                choice_number=wire,
                 current_turn=current_turn
             )
             # Learn what this choice actually did (stat/energy/mood delta) so the EVENT
-            # CHOICES panel can describe each option from real observations. Recorded by
-            # the game's select_index (stable meaning), not the position (varies per sighting).
+            # CHOICES panel can describe each option from real observations. Recorded by the
+            # option's own number (what was sent), not select_index (1 on most options).
             manager = getattr(strategy, "event_manager", None)
             if manager is not None and before_chara:
-                choices = (event.get("event_contents_info") or {}).get("choice_array") or []
-                select_index = 0
-                if isinstance(choice, int) and 0 <= choice < len(choices):
-                    select_index = int((choices[choice] or {}).get("select_index") or 0)
+                select_index = int(wire or 0)
                 after_chara = ((result or {}).get("data") or {}).get("chara_info") or {}
                 manager.record_choice_outcome(event.get("story_id"), select_index, before_chara, after_chara)
             return result
@@ -1690,6 +1876,37 @@ class CareerRunner:
         data["choice_number"] = self._reward_choice(client, data.get("event_id"), data.get("chara_id", 0),
                                                      data.get("choice_number"), data.get("current_turn"))
         return client.check_event(**data)
+
+    @staticmethod
+    def _option_numbers(choices):
+        """Each offered option's own number: its gain_select_id_index, else its 1-based position."""
+        return [int((c or {}).get("gain_select_id_index") or 0) or i + 1 for i, c in enumerate(choices)]
+
+    @classmethod
+    def _wire_choice(cls, event, pos):
+        """check_event's choice_number for the option at 0-based position `pos`: that option's own
+        number (gain_select_id_index), never the position. Verified 2026-12-02:
+          - the real client sends 1..N on a multi-option event (0 only when there is one option);
+          - URA's reward deltas apply the option numbered choice_number in 159 of 159 cases;
+          - Grandmasters story 400005105 numbers its options 5, 2, 4 and 205s on anything else.
+        Until then the position went out raw, so "option 2" landed on option 1 and the last option
+        of an event could never be picked (URA's finale event, numbered e.g. 5, 1, 2, was snapped)."""
+        choices = (event.get("event_contents_info") or {}).get("choice_array") or []
+        if not choices:
+            return 0
+        numbers = cls._option_numbers(choices)
+        p = int(pos or 0)
+        if not 0 <= p < len(numbers):
+            print(f"[event] chooser position {pos} is not one of {len(numbers)} options: taking option 1",
+                  flush=True)
+            p = 0
+        return numbers[p]
+
+    @classmethod
+    def _choice_position(cls, choices, wire):
+        """0-based position of the option numbered `wire` (first option when none matches)."""
+        numbers = cls._option_numbers(choices)
+        return numbers.index(int(wire or 0)) if int(wire or 0) in numbers else 0
 
     def _reward_choice(self, client, event_id, chara_id, choice, current_turn, force=False):
         """URA reward-selection events: get_choice_reward returns the offered rewards, each tagged with
@@ -1943,16 +2160,20 @@ class CareerRunner:
         digits = "".join(ch for ch in req if ch.isdigit())
         return int(digits) if req.startswith("TOP") and digits else 18
 
-    def _clock_retry_allowed(self, goal, goals_known, rank, preset):
+    def _clock_retry_allowed(self, goal, goals_known, rank, preset, turn=0):
         """Grand Live takes a clock only to re-run a career-goal race that missed its requirement:
         every other continue was answered 205 (77 of 92 in five careers, 2026-10-16), 13-18 rejected
-        calls per career. Other scenarios accept clocks on any race (MANT: 1,242 non-goal continues
-        accepted), so they keep retrying every loss -- and so does a trainee with no goal data."""
+        calls per career. Grandmasters is the same before its finale (29/29 continues on met goals
+        refused, 2026-12-02) and accepts them in the finale (29/29 at turn 78). Other scenarios
+        accept clocks on any race (MANT: 1,242 non-goal continues accepted), so they keep retrying
+        every loss -- and so does a trainee with no goal data."""
         try:
             scenario = self._scenario_id(preset)
         except AttributeError:          # bare runner (tests): no resolved scenario yet
             scenario = int((preset or {}).get("scenario_id") or 4)
-        if scenario != 3 or not goals_known:
+        if scenario not in (3, 5) or not goals_known:
+            return True
+        if scenario == 5 and int(turn or 0) >= 73:
             return True
         return goal is not None and int(rank or 0) > self._rank_needed(goal)
 
@@ -1989,9 +2210,10 @@ class CareerRunner:
         goal, goals_known = self._goal_race(program_id, current_turn, chara)
         ranks = [rank]
         if 2 <= rank <= 18:
-            if not self._clock_retry_allowed(goal, goals_known, rank, preset):
+            if not self._clock_retry_allowed(goal, goals_known, rank, preset, current_turn):
                 self._log("race_loss", current_turn,
-                          f"rank {rank}: no clock (Grand Live only allows one after a missed goal)")
+                          f"rank {rank}: no clock (Grand Live/Grandmasters only allow one after a "
+                          f"missed goal, or in the Grandmasters finale)")
             elif force_clocks:
                 self._log("race_clock_force", current_turn, f"forcing 1st place on debut (rank {rank})")
             else:
@@ -1999,7 +2221,7 @@ class CareerRunner:
                           f"loss (rank {rank}) -> using clocks while available")
 
         while (self._retry_on_loss(program_id, rank, preset, force_clocks)
-               and self._clock_retry_allowed(goal, goals_known, rank, preset)
+               and self._clock_retry_allowed(goal, goals_known, rank, preset, current_turn)
                and (std_clocks > 0 or free_clocks > 0)):
             clocks_left = std_clocks + free_clocks
             continue_type = 1 if free_clocks > 0 else 2

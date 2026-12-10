@@ -424,6 +424,12 @@ class GateKeeper:
             'single_mode_free/reserve_race': 'reserve_race',
             'single_mode_free/race_out': 'race_out',
             'single_mode_free/race_start': 'race_start',
+            # Grandmasters' own races: paced like ordinary races, not at the 0.3s unknown-call default.
+            'single_mode_free/venus_race_entry': 'race_entry',
+            'single_mode_free/venus_race_start': 'race_start',
+            'single_mode_free/venus_race_end': 'race_end',
+            'single_mode_free/venus_race_out': 'race_out',
+            'single_mode_free/spirit_use': 'exec_command',   # a confirm dialog, not an instant call
             'single_mode_free/load': 'load_career',
             'single_mode_free/finish': 'finish_career'
         }

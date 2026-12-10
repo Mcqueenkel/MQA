@@ -173,7 +173,7 @@ def test_end_dump_empty_list_still_spends_leftover():
     assert bought == 1 and [c["skill_id"] for c in sb.last_candidates] == [9]
 
 
-# ---- after the listed skills: GOLD skills, then everything else (user's order, 2026-10-20) ------
+# ---- after the listed skills: the most grade for the SP left (2026-12-02; golds-first before) ----
 
 TOP_RUNNER, LEADERS_PRIDE = 201271, 201272        # real Front Runner gold and its white
 
@@ -187,18 +187,36 @@ def _gold_order_sb(extra):
     return sb
 
 
-def test_golds_come_right_after_the_listed_skills():
-    # The leftover sort ranks an unlisted ○ (priority 500) and a cheap white (best grade per SP) above
-    # a gold; Top Runner sat unbought in 7 of 10 careers that way.
-    sb = _gold_order_sb([
-        {"skill_id": 9, "name": "Right-Handed ○", "cost": 80, "priority": 500},
-        {"skill_id": 8, "name": "White", "cost": 80, "priority": 999},
-        {"skill_id": TOP_RUNNER, "name": "Top Runner", "cost": 160, "priority": 999},
-        {"skill_id": 200571, "name": "Race Planner", "cost": 160, "priority": 999, "fits": False}])
-    sb.buy(None, _state(sp=99999, turn=78), {}, force=True)
-    assert [c["skill_id"] for c in sb.last_candidates] == [1, TOP_RUNNER, 9, 8, 200571]
-    sb.buy(None, _state(sp=260, turn=78), {}, force=True)
-    assert [c["skill_id"] for c in sb.last_selected] == [1, TOP_RUNNER]   # the gold before the ○
+def test_leftover_sp_buys_the_most_grade_not_golds_first():
+    # 2026-12-02: golds-first replaced by a group knapsack. With 330 SP after the listed skill, three
+    # 108-SP whites (217 grade each) beat one 323-SP gold (508): 651 grade against 508.
+    whites = [{"skill_id": 10 + i, "group_id": 10 + i, "name": f"W{i}", "cost": 108, "priority": 999,
+               "grade_value": 217} for i in range(3)]
+    gold = {"skill_id": TOP_RUNNER, "group_id": 20127, "name": "Top Runner", "cost": 323,
+            "priority": 999, "grade_value": 508}
+    sb = _gold_order_sb([gold] + whites)
+    sb.buy(None, _state(sp=100 + 330, turn=78), {}, force=True)
+    assert sorted(c["skill_id"] for c in sb.last_selected) == [1, 10, 11, 12]
+
+
+def test_a_gold_is_still_bought_when_it_is_the_better_buy():
+    gold = {"skill_id": TOP_RUNNER, "group_id": 20127, "name": "Top Runner", "cost": 300,
+            "priority": 999, "grade_value": 600}
+    white = {"skill_id": 8, "group_id": 8, "name": "White", "cost": 250, "priority": 999, "grade_value": 300}
+    sb = _gold_order_sb([white, gold])
+    sb.buy(None, _state(sp=100 + 300, turn=78), {}, force=True)
+    assert [c["skill_id"] for c in sb.last_selected] == [1, TOP_RUNNER]
+
+
+def test_one_option_per_skill_group():
+    # A gold carries its white; both are offered in group 20127, only one can count.
+    gold = {"skill_id": TOP_RUNNER, "group_id": 20127, "name": "Top Runner", "cost": 342,
+            "priority": 999, "grade_value": 508, "bundled_skill_ids": [LEADERS_PRIDE]}
+    white = {"skill_id": LEADERS_PRIDE, "group_id": 20127, "name": "Leader's Pride", "cost": 180,
+             "priority": 999, "grade_value": 217}
+    sb = _gold_order_sb([white, gold])
+    chosen = sb._best_for_sp([white, gold], set(), set(), 400)
+    assert [c["skill_id"] for c in chosen] == [TOP_RUNNER]
 
 
 def test_a_gold_whose_white_is_already_in_the_batch_costs_only_the_gold():
@@ -302,9 +320,290 @@ def test_a_listed_skill_for_another_running_style_is_treated_as_unlisted():
     assert [(c["skill_id"], c["priority"], c["fits"]) for c in as_pace] == [(fr, 999, False)]
 
 
+# ---- Mejiro Ramonu: +Training Effectiveness per owned speed skill, up to 5 ------------------------
+
+RAMONU = {"support_card_id": 30134}
+
+
+def _speed_sb(n=7):
+    """A buyer whose skills 1..n are speed skills (own groups), cost 100 + 10 * id; 99 is not."""
+    sb = _sb()
+    sb.speed_skill_ids = set(range(1, n + 1))
+    sb.skill_to_group_id = {i: 1000 + i for i in range(1, 100)}
+    pool = [{"skill_id": i, "group_id": 1000 + i, "cost": 100 + 10 * i, "fits": True}
+            for i in [*range(n, 0, -1), 99]]
+    sb._candidates = lambda chara, preset: [dict(c) for c in pool]
+    sent = []
+    sb._buy_batch = lambda client, state, sel, t, **_kw: (sent.append([c["skill_id"] for c in sel]) or (state, len(sel)))
+    return sb, sent
+
+
+def _deck_state(cards, owned=(), sp=1000, turn=30):
+    st = _state(sp=sp, turn=turn)
+    st["data"]["chara_info"].update(support_card_array=list(cards),
+                                    skill_array=[{"skill_id": s} for s in owned])
+    return st
+
+
+def test_ramonu_deck_buys_the_cheapest_speed_skills_until_five():
+    sb, sent = _speed_sb()
+    _, bought = sb.buy(None, _deck_state([RAMONU, {"support_card_id": 30028}], owned=[3]), {}, force=False)
+    assert bought == 4 and sent == [[1, 2, 4, 5]]          # owns 1 of 5: the 4 cheapest others, never 99
+    assert sb.speed_skill_need(_deck_state([RAMONU], owned=[3]))[1] == 0   # bought ones count as owned
+
+
+def test_ramonu_buy_waits_for_sp_and_stops_at_five():
+    sb, sent = _speed_sb()
+    _, bought = sb.buy(None, _deck_state([RAMONU], sp=250), {}, force=False)
+    assert sent == [[1, 2]] and bought == 2                # 110 + 120 fit in 250, 130 does not
+    sb2, sent2 = _speed_sb()
+    _, bought = sb2.buy(None, _deck_state([RAMONU], owned=[1, 2, 3, 4, 5]), {}, force=False)
+    assert bought == 0 and sent2 == []
+
+
+def test_no_ramonu_no_speed_buying():
+    sb, sent = _speed_sb()
+    _, bought = sb.buy(None, _deck_state([{"support_card_id": 30028}]), {}, force=False)
+    assert bought == 0 and sent == []
+
+
+def test_speed_skills_are_marked_from_master_data():
+    from career_bot.core.master_data import _raises_speed
+    assert _raises_speed({"icon_id": 20011, "ability_type_1_1": 27, "float_ability_value_1_1": 1500})
+    assert not _raises_speed({"icon_id": 20011, "ability_type_1_1": 22, "float_ability_value_1_1": 1500})
+    assert not _raises_speed({"icon_id": 30011, "ability_type_1_2": 27, "float_ability_value_1_2": 1500})
+    assert not _raises_speed({"icon_id": 20011, "ability_type_1_1": 27, "float_ability_value_1_1": -500})
+
+
+
+def _hint_brain(owned=()):
+    """A training brain whose speed buyer knows skills 1-5 as speed skills; Ramonu (slot 3) hints
+    skills 1,2,3,9 (3/4 speed), Fine Motion (slot 4) hints only non-speed skill 9."""
+    from career_bot.core.training_brain import BaseTrainingStrategy
+    sb, _ = _speed_sb(5)
+    sb.data_store = type("DS", (), {"support_list": lambda self: {
+        "30134": {"hint_skills": [1, 2, 3, 9]}, "30010": {"hint_skills": [9]}}})()
+    brain = BaseTrainingStrategy.__new__(BaseTrainingStrategy)
+    brain._speed_buyer = sb
+    chara = {"support_card_array": [{"position": 3, "support_card_id": 30134},
+                                    {"position": 4, "support_card_id": 30010}],
+             "skill_array": [{"skill_id": s} for s in owned]}
+    return brain, chara
+
+
+def test_speed_hints_score_extra_through_turn_42_while_short_of_five():
+    brain, chara = _hint_brain()
+    v = brain.SPEED_HINT_VALUE
+    assert abs(brain._speed_hint_bonus({3}, chara, 10) - v * 0.75) < 1e-9
+    assert brain._speed_hint_bonus({4}, chara, 10) == 0.0          # Fine Motion teaches no speed skill
+    assert abs(brain._speed_hint_bonus({3, 4}, chara, 42) - v * 0.75) < 1e-9
+    assert brain._speed_hint_bonus({3}, chara, 43) == 0.0          # after turn 42: normal hint value only
+    full, chara5 = _hint_brain(owned=[1, 2, 3, 4, 5])
+    assert full._speed_hint_bonus({3}, chara5, 10) == 0.0          # 5 owned: nothing left to chase
+
+
+
+def _evo_sb():
+    """Condition 77 belongs to gold 500's evolution; 600 is some other gold, 7 a white."""
+    sb = _sb()
+    sb.evolved_by_condition = {77: 500, 88: 999}
+    sb.speed_skill_ids = set()
+    pool = [{"skill_id": 7, "group_id": 7, "cost": 90, "priority": 999, "fits": True},
+            {"skill_id": 600, "group_id": 6, "cost": 150, "priority": 999, "fits": True},
+            {"skill_id": 500, "group_id": 5, "cost": 170, "priority": 999, "fits": False}]
+    sb._candidates = lambda chara, preset: [dict(c) for c in pool] if not preset.get("learn_skill_only_user_provided") else []
+    sent = []
+    sb._buy_batch = lambda client, state, sel, t, **_kw: (sent.append([c["skill_id"] for c in sel]) or (state, len(sel)))
+    return sb, sent
+
+
+def _evo_state(sp=1000, conds=(77,)):
+    st = _state(sp=sp, turn=20)
+    st["data"]["chara_info"]["skill_upgrade_info_array"] = [{"condition_id": c} for c in conds]
+    return st
+
+
+def test_the_trainees_evolvable_gold_is_bought_mid_run_even_off_style():
+    sb, sent = _evo_sb()
+    _, bought = sb.buy(None, _evo_state(), {}, force=False)
+    assert bought == 1 and sent == [[500]]           # only the gold that evolves, style mismatch or not
+    sb2, sent2 = _evo_sb()
+    assert sb2.buy(None, _evo_state(sp=100), {}, force=False)[1] == 0 and sent2 == []   # waits for SP
+    sb3, sent3 = _evo_sb()
+    assert sb3.buy(None, _evo_state(conds=()), {}, force=False)[1] == 0 and sent3 == []  # none reported
+
+
+def test_the_end_dump_buys_the_evolvable_gold_first():
+    sb, sent = _evo_sb()
+    sb.buy(None, _evo_state(sp=200), {"skill_dump_leftover": False}, force=True)
+    assert sent == [[500]]
+
+
+def test_no_awakening_golds_switch_skips_the_trainees_own_golds(monkeypatch):
+    import career_bot.core.skills as skills
+    sb, sent = _evo_sb()
+    sb.evolved_awakening = {500: {100602: 3}}
+    st = _evo_state()
+    st["data"]["chara_info"]["card_id"] = 100602
+    monkeypatch.setattr(skills, "NO_AWAKENING_GOLDS", True)
+    assert sb._banned_golds(st["data"]["chara_info"]) == {500}
+    assert sb.buy(None, st, {}, force=False)[1] == 0 and sent == []
+    monkeypatch.setattr(skills, "NO_AWAKENING_GOLDS", False)
+    assert sb.buy(None, st, {}, force=False)[1] == 1 and sent == [[500]]
+
+
 if __name__ == "__main__":
     for name, fn in sorted(globals().items()):
         if name.startswith("test_") and callable(fn):
             fn()
             print("PASS ", name)
     print("skill buy OK")
+
+
+def test_an_unhinted_awakening_gold_that_evolves_is_offered_at_full_price():
+    """Taiki's Changing Gears (201051) is her awakening-3 gold and the base of an evolution, but no
+    hint ever lists it, so it never reached the menu. It is offered at full price, white bundled."""
+    sb = _sb()
+    sb.evolved_by_condition = {77: 201051}
+    sb.evolved_awakening = {201051: {101001: 3}}
+    sb.speed_skill_ids = set()
+    sb._candidates = lambda chara, preset: []
+    sent = []
+    sb._buy_batch = lambda client, state, sel, t, **_kw: (sent.append(sel) or (state, len(sel)))
+    st = _evo_state()
+    ci = st["data"]["chara_info"]
+    ci.update(card_id=101001, talent_level=5)
+    _, bought = sb.buy(None, st, {}, force=False)
+    assert bought == 1 and [c["skill_id"] for c in sent[0]] == [201051] and sent[0][0]["awakening"]
+    assert sent[0][0]["cost"] >= sb.skill_costs[201051]
+    ci["talent_level"] = 2                                   # awakening 3 not reached: nothing
+    sent.clear()
+    assert SkillBuyer_buy(sb, st) == 0 and sent == []
+    ci.update(talent_level=5, card_id=100101)                # another trainee's gold: nothing
+    assert SkillBuyer_buy(sb, st) == 0 and sent == []
+
+
+def SkillBuyer_buy(sb, st):
+    sb.failed_this_career.clear()
+    return sb.buy(None, st, {}, force=False)[1]
+
+
+def test_buy_batch_lets_an_awakening_gold_past_the_hint_check(monkeypatch):
+    import career_bot.core.skills as sk
+    monkeypatch.setattr(sk, "server_sleep", lambda *a, **k: None)
+    sb = _sb()
+    sent = []
+    client = type("C", (), {"gain_skills": lambda self, payload, turn, retry_205=0: sent.append(payload) or {}})()
+    st = _state(sp=1000, turn=20)
+    hinted = {"skill_id": 201051, "cost": 160}
+    assert sb._buy_batch(client, st, [dict(hinted)], 20)[1] == 0 and sent == []     # no hint, no flag
+    assert sb._buy_batch(client, st, [dict(hinted, awakening=True, bundled_skill_ids=[201052])], 20)[1] == 1
+    assert sent == [[{"skill_id": 201051, "level": 1}, {"skill_id": 201052, "level": 1}]]
+
+
+def test_awakening_gold_respects_blacklist_hints_and_latches_a_refusal(monkeypatch):
+    import career_bot.core.skills as sk
+    monkeypatch.setattr(sk, "server_sleep", lambda *a, **k: None)
+    sb = _sb()
+    sb.evolved_awakening = {201051: {101001: 3}}
+    ci = {"card_id": 101001, "talent_level": 5, "skill_array": [], "skill_tips_array": [], "turn": 20, "skill_point": 1000}
+    assert [c["skill_id"] for c in sb._awakening_candidates(ci, {201051}, {})] == [201051]
+    assert sb._awakening_candidates(ci, {201051}, {"learn_skill_blacklist": ["Changing Gears"]}) == []
+    hinted = dict(ci, skill_tips_array=[{"group_id": 20105, "rarity": 2, "level": 1}])
+    assert sb._awakening_candidates(hinted, {201051}, {}) == []          # the hint path decides
+    white_hint = dict(ci, skill_tips_array=[{"group_id": 20105, "rarity": 1, "level": 1}])
+    assert [c["skill_id"] for c in sb._awakening_candidates(white_hint, {201051}, {})] == [201051]
+    def refuse(self, payload, turn, retry_205=0):
+        raise RuntimeError("API error 205 on single_mode/gain_skills")
+    client = type("C", (), {"gain_skills": refuse})()
+    cand = sb._awakening_candidates(ci, {201051}, {})
+    sb._buy_batch(client, {"data": {"chara_info": ci}}, cand, 20)
+    assert 201051 not in sb.failed_this_career                     # one 205 may be a desync
+    sb._buy_batch(client, {"data": {"chara_info": ci}}, sb._awakening_candidates(ci, {201051}, {}), 20)
+    assert 201051 in sb.failed_this_career and sb._awakening_candidates(ci, {201051}, {}) == []
+
+
+def test_ready_evolutions_needs_the_gold_and_every_condition():
+    """Taiki 3290 (2026-12-04) met every condition and owned both golds, yet kept the plain golds:
+    an evolution is taken at the close-out, not automatic."""
+    sb = _sb()
+    sb.evolved_base = {101001111: 201051, 101001211: 200681}
+    sb.evolved_slots = {101001111: {1: [10100101], 2: [10100102]},
+                        101001211: {1: [10100103, 10100104], 2: [10100105]}}
+    def row(cid, done):
+        return {"condition_id": cid, "total_count": 2, "current_count": 2 if done else 1}
+    ci = {"skill_array": [{"skill_id": 201051}, {"skill_id": 200681}],
+          "skill_upgrade_info_array": [row(10100101, True), row(10100102, False), row(10100103, False),
+                                       row(10100104, True), row(10100105, True)]}
+    assert sb.ready_evolutions(ci) == [101001211]          # one option of slot 1 is enough
+    ci["skill_upgrade_info_array"][1] = row(10100102, True)
+    assert sb.ready_evolutions(ci) == [101001111, 101001211]
+    assert sb.ready_evolutions(dict(ci, skill_array=[{"skill_id": 201051}])) == [101001111]   # gold needed
+    assert sb.ready_evolutions({}) == []
+
+
+def test_close_career_sends_evolutions_in_factor_select_and_falls_back_on_refusal():
+    """The game's own close-out: factor_select {current_turn, skill_id_array: [evolved ids]} (capture
+    2026-12-04). A refused evolution retries the plain confirm so the slot still releases."""
+    from uma_api.client import UmaClient
+    for refuse in (False, True):
+        c = UmaClient.__new__(UmaClient)
+        c.current_scenario_id, c.viewer_id = 5, 1
+        sent = []
+        def factor_select(current_turn=None, skill_id_array=None):
+            sent.append(skill_id_array)
+            if refuse and skill_id_array:
+                raise RuntimeError("API error 525 on single_mode_venus/factor_select")
+            return {"data": {"single_mode_factor_select_common": {"factor_select_info_array": [{"lottery_id": 7}]}}}
+        lottery = []
+        c.load_career = lambda: {}
+        c.factor_select = factor_select
+        c.finish_career = lambda **kw: lottery.append(kw["factor_lottery_id"]) or {}
+        c.change_nickname = lambda tcid: None
+        c.close_career(78, trained_chara_id=5, evolve_skill_ids=[101001211])
+        assert sent == ([[101001211], None] if refuse else [[101001211]]) and lottery == [7]
+
+
+def test_end_dump_buys_the_skills_an_evolution_still_lacks():
+    """Rudolf, career 2 on 2026-12-04: Dominator owned, 150,000 fans done (slot 1's second option),
+    but 1/2 medium race skills and 1/2 acceleration skills, so Eyes of an Emperor was never taken."""
+    sb = _sb()
+    sb.evolved_base = {101701111: 201151}
+    sb.evolved_slots = {101701111: {1: [10170101, 10170102], 2: [10170103], 3: [10170104]}}
+    sb.condition_text = {10170101: "Earn Director Akikawa's approval", 10170102: "Earn at least 150,000 fans",
+                         10170103: "Obtain at least 2 medium race skills",
+                         10170104: "Obtain at least 2 skills that increase acceleration"}
+    def row(cid, cur, tot):
+        return {"condition_id": cid, "current_count": cur, "total_count": tot}
+    ci = {"skill_array": [{"skill_id": 201151}],
+          "skill_upgrade_info_array": [row(10170101, 0, 1), row(10170102, 150000, 150000),
+                                       row(10170103, 1, 2), row(10170104, 1, 2)]}
+    assert sb.ready_evolutions(ci) == []
+    assert sb.evolution_skill_needs(ci) == [(101701111, 201151, [(("tag", 203), 1), (("ability", 31), 1)])]
+    MED, BOTH, ACC = 90010, 90020, 90030                  # three different groups (id // 10)
+    sb.skill_tags.update({MED: [203], BOTH: [203], ACC: [101]})
+    sb.skill_abilities.update({MED: {27}, BOTH: {31}, ACC: {31}})
+    pool = [{"skill_id": MED, "cost": 100}, {"skill_id": ACC, "cost": 90}, {"skill_id": BOTH, "cost": 150}]
+    # BOTH is medium AND acceleration: one buy finishes both conditions
+    assert [c["skill_id"] for c in sb._evolution_condition_picks(ci, pool, 1000)] == [BOTH]
+    assert sb._evolution_condition_picks(ci, pool, 120) == []          # can't afford the set: buy nothing
+    pool = [{"skill_id": MED, "cost": 100}, {"skill_id": ACC, "cost": 90}]
+    assert sorted(c["skill_id"] for c in sb._evolution_condition_picks(ci, pool, 1000)) == [MED, ACC]
+    # the evolvable golds are paid first, at their bundled price: 900 of 1000 SP leaves too little
+    gold = [{"skill_id": 8001, "cost": 900}]
+    assert sb._evolution_condition_picks(ci, pool, 1000, gold) == []
+    # an upgrade of an owned group (a gold over its owned white) adds no skill to the count
+    sb.skill_to_group_id[MED] = sb.skill_to_group_id[201151] = 20115
+    assert sb._evolution_condition_picks(ci, pool, 1000) == []
+    del sb.skill_to_group_id[MED]
+    # an unowned base gold that will not be bought this time: nothing is bought for its evolution
+    unowned = dict(ci, skill_array=[])
+    assert sb._evolution_condition_picks(unowned, pool, 1000) == []
+    assert len(sb._evolution_condition_picks(unowned, pool, 1000, [{"skill_id": 201151, "cost": 200}])) == 2
+    # once both land, slot 1 counts as met through the fans option
+    ci["skill_upgrade_info_array"][2:] = [row(10170103, 2, 2), row(10170104, 2, 2)]
+    assert sb.ready_evolutions(ci) == [101701111] and sb.evolution_skill_needs(ci) == []
+    # an unmet slot with no skill option (Akikawa only) makes the evolution impossible: nothing bought
+    sb.evolved_slots = {101701111: {1: [10170101], 2: [10170103]}}
+    ci["skill_upgrade_info_array"][2] = row(10170103, 1, 2)
+    assert sb.evolution_skill_needs(ci) == []

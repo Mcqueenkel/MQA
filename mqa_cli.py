@@ -25,7 +25,7 @@ import time
 import urllib.error
 import urllib.request
 
-SCENARIOS = {1: "URA", 2: "Unity", 3: "Grand Live", 4: "MANT"}
+SCENARIOS = {1: "URA", 2: "Unity", 3: "Grand Live", 4: "MANT", 5: "Grandmasters"}
 
 
 class MQAError(Exception):

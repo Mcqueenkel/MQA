@@ -221,8 +221,8 @@ const els = {
         // Scenario is CHOSEN at terminal startup and FROZEN for the session. This is a READ-ONLY
         // shower -- it just displays the active scenario (restart the terminal to choose again). No
         // toggle. state.scenarioType is kept in sync because the deck UI + start-request read it.
-        const SCENARIO_ID_TO_TYPE = { 2: 'Unity', 4: 'Mant', 1: 'Ura', 3: 'GrandLive' };
-        const SCENARIO_TYPE_TO_ID = { Unity: 2, Ura: 1, GrandLive: 3, Mant: 4 };
+        const SCENARIO_ID_TO_TYPE = { 2: 'Unity', 4: 'Mant', 1: 'Ura', 3: 'GrandLive', 5: 'Grandmasters' };
+        const SCENARIO_TYPE_TO_ID = { Unity: 2, Ura: 1, GrandLive: 3, Mant: 4, Grandmasters: 5 };
         function currentScenarioId() { return SCENARIO_TYPE_TO_ID[state.scenarioType] || 4; }
 
         function syncScenarioControls(lock) {
@@ -794,8 +794,9 @@ const els = {
             const disabled = Boolean(settings.disabled);
             const restoreMin = Number.isFinite(Number(settings.restoreMin)) ? Number(settings.restoreMin) : Number(settings.restore_min);
             const restoreMax = Number.isFinite(Number(settings.restoreMax)) ? Number(settings.restoreMax) : Number(settings.restore_max);
-            els.turnDelayMin.value = String(settings.min);
-            els.turnDelayMax.value = String(settings.max);
+            // NO CD shows the saved minutes greyed out (the server holds 0 while it is on).
+            els.turnDelayMin.value = String(disabled && Number.isFinite(restoreMin) ? restoreMin : settings.min);
+            els.turnDelayMax.value = String(disabled && Number.isFinite(restoreMax) ? restoreMax : settings.max);
             els.turnDelayMin.dataset.restoreValue = String(Number.isFinite(restoreMin) ? restoreMin : settings.min);
             els.turnDelayMax.dataset.restoreValue = String(Number.isFinite(restoreMax) ? restoreMax : settings.max);
             els.turnDelayMin.disabled = disabled;
@@ -1187,7 +1188,9 @@ const els = {
             if (!selection.trainee) return 'Pick a trainee in SETUP';
             if (selection.veterans.length < (selection.guestParent ? 1 : 2))
                 return selection.guestParent ? 'Pick 1 owned parent in SETUP' : 'Pick 2 parents in SETUP';
-            if (!selection.deck) return 'Pick a deck in SETUP';
+            // A finished career's deck that matches no saved deck has the placeholder id 'active': a new
+            // career can only start from a saved deck slot.
+            if (!selection.deck || !Number(selection.deck.id)) return 'Pick a deck in SETUP';
             if (!selection.friend) return 'Pick a friend support in SETUP';
             const parentErr = getParentSelectionError();
             if (parentErr) return parentErr;
@@ -2648,8 +2651,9 @@ const els = {
         function formatRunEstimate(n) {
             // CAREER (MIN) is the length of each career (+~1 min per career to start and finish it);
             // a career that plays slower than that with no waiting at all just takes longer.
-            const lo = Number(els.turnDelayMin && els.turnDelayMin.value) || 0;
-            const hi = Number(els.turnDelayMax && els.turnDelayMax.value) || 0;
+            const noCd = Boolean(els.turnDelayMin && els.turnDelayMin.disabled);   // boxes show saved minutes under NO CD
+            const lo = noCd ? 0 : Number(els.turnDelayMin && els.turnDelayMin.value) || 0;
+            const hi = noCd ? 0 : Number(els.turnDelayMax && els.turnDelayMax.value) || 0;
             const fmt = (m) => m < 90 ? `${Math.round(m)} min` : `${(m / 60).toFixed(1)} hr`;
             return `${fmt(n * (lo + 1))} – ${fmt(n * (hi + 1))}`;
         }
@@ -2729,7 +2733,9 @@ const els = {
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify(body)
                 });
-                if (!data.success) throw new Error(data.detail || 'Start failed');
+                // FastAPI's 422 detail is a list of objects; show it as text, not "[object Object]".
+                const detail = typeof data.detail === 'string' ? data.detail : JSON.stringify(data.detail);
+                if (!data.success) throw new Error(detail || 'Start failed');
                 state.displayedClocksUsed = Number(data.runner && data.runner.clocks_used || 0);
                 renderAccountStrip(data.account);
                 if (data.account && data.account.career && data.account.career.active) {

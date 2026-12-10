@@ -62,6 +62,22 @@ def test_toggle_off_always_rests():
     assert _g()._rest_alternative([_wit(2)], {}, {"grand_live_wit_over_rest": False}, 30) is None
 
 
+def test_a_fairly_good_wit_beats_a_rest_even_next_to_a_stronger_board():
+    # Live 2026-10-20..11-14: the stats ratio guard sent 284 of 348 rests to rest with a safe Wit offered.
+    stat = lambda v: [{"target_type": 1, "value": v}]
+    spd = {"command_type": 1, "command_id": 101, "failure_rate": 40, "params_inc_dec_info_array": stat(30)}
+    wit = lambda partners, fail=0: {"command_type": 1, "command_id": 106, "failure_rate": fail, "training_partner_array": partners,
+                                    "params_inc_dec_info_array": [{"target_type": 5, "value": 12}]}
+    chara = {"evaluation_info_array": [{"target_id": 1, "evaluation": 90}, {"target_id": 2, "evaluation": 40},
+                                       {"target_id": 3, "evaluation": 30}]}
+    g = _g()
+    assert g._rest_alternative([spd, wit([2])], chara, {}, 30) is None             # 1 bonding card: rest
+    assert g._rest_alternative([spd, wit([1])], chara, {}, 30) == wit([1])         # a rainbow: Wit
+    assert g._rest_alternative([spd, wit([2, 3])], chara, {}, 30) == wit([2, 3])   # 2 deck cards: Wit
+    assert g._rest_alternative([spd, wit([1], fail=12)], chara, {}, 30) is None    # unsafe: rest
+    assert g._rest_alternative([spd, wit([1])], chara, {"grand_live_wit_over_rest": False}, 30) is None
+
+
 def test_the_shared_base_still_rests():
     # The SHARED base keeps the old no-op; scenarios opt in. MANT/URA opted in later -- all four are
     # covered together in tests/test_wit_over_rest_all_scenarios.py.

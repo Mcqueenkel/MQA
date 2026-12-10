@@ -85,6 +85,7 @@ TUNABLE_KEYS = (
     "mant_wit_over_rest", "mant_wit_rest_max", "ura_wit_over_rest", "ura_wit_rest_max",
     "unity_wit_over_rest", "unity_wit_rest_max",
     "grand_live_wit_over_rest", "grand_live_wit_rest_max",
+    "grandmasters_wit_over_rest", "grandmasters_wit_rest_max",
     # ---- SCENARIO-SPECIFIC KNOBS -------------------------------------------------------------
     # Everything below is read by exactly one scenario. They MUST be listed here even though the
     # scenario reads them straight off the preset: serialize_preset drops any key it does not know,
@@ -137,6 +138,8 @@ TUNABLE_KEYS = (
     # skip a scheduled race on bad aptitude / 3rd race in a row / near a goal race / bad mood
     # (default: on for Grand Live, off elsewhere -- see RACE_POLICY["optional_race_guard"])
     "optional_race_guard",
+    # Grandmasters learned value model (core/value_model.py); False turns it off for this preset
+    "value_model",
     # Aoharu (Unity Cup) phase-weighted training value: per-phase {arrows, building, rainbow, burst}
     # weights (early/mid/end) -- prefer rainbows/soul-bursts, de-emphasize raw stats + bond-building late.
     "unity_phase_weights",

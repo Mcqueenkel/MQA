@@ -25,12 +25,12 @@ def run():
     # Round-trip: a value the SWEEP caches under the guest key is re-hit by the READER. The sweep keys
     # on _succession_cache_pair(req) == (10, 99); before the fix it keyed on (10, 0) and this MISSED.
     main._succession_rank_point_cache.clear()
-    main._succession_rank_point_cache[main._succession_cache_pair(guest)] = 137
+    main._remember_succession_point(main._succession_cache_pair(guest), 137)
     main.active_parent_rank_points = {}     # force cache path (no affinity/estimate)
     assert main.selected_succession_rank_point(guest) == 137, "guest cache lookup missed"
 
     # The owned slot the request actually sends (0) must NOT be what we key on for a guest.
-    assert (10, 0) not in main._succession_rank_point_cache
+    assert not any(k[:2] == (10, 0) for k in main._succession_rank_point_cache)
 
     print("ok: succession cache key is consistent across read/write for guest + owned parents")
 

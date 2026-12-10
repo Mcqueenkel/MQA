@@ -51,6 +51,10 @@ class UraStrategy(BaseTrainingStrategy):
     # the LIVE in-game cap). Override per stat via stat_caps; disable via scenario_stat_caps=False.
     DEFAULT_STAT_CAPS = (1400, 1400, 1400, 1400, 1400)
 
+    # The user's rule (2026-11-23): in URA, Stamina is needed only up to 350, whatever the goal races'
+    # distances; past it Stamina trainings score x STAMINA_FOCUS (0.7) like everywhere else.
+    STAMINA_NEED = 350
+
     # Flat score bonus for a training facility with a rival VERSUS duel waiting. DOMINANT by
     # design (our tile scores live in ~0..3): the working fork uses the same always-take-the-duel
     # policy ("massive bonus to prioritize duels"). Preset-tunable via "ura_versus_bonus".
