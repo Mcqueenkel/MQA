@@ -25,6 +25,9 @@ DISTANCE_TAGS_ALL = frozenset(DISTANCE_TAG_KEYS.values())
 # "that increases speed", up to a cap: card id -> that cap. Only Mejiro Ramonu SSR has it
 # (+4% each, up to 5), so its decks buy speed skills during the run until the cap is owned.
 SPEED_SKILL_CARDS = {30134: 5}
+# Off since 2026-12-10 (user's call): no early speed-skill buying and no speed-hint bonus in training.
+# SWEEPY_RAMONU_SPEED_SKILLS=1 turns it back on.
+RAMONU_SPEED_SKILLS = os.environ.get("SWEEPY_RAMONU_SPEED_SKILLS") == "1"
 # Never buy the trainee's own awakening golds (the bases of its evolved skills, e.g. Oguri Cap (Alt)'s
 # Gourmand / Innate Experience), by hint or at full price: user's call 2026-12-10.
 # SWEEPY_NO_AWAKENING_GOLDS=0 buys them again.
@@ -442,6 +445,8 @@ class SkillBuyer:
     def speed_skill_need(self, chara):
         """(skills that count, still missing) for the deck's per-speed-skill card, or (0, 0).
         Counted per skill group (a gold and its white are one), so it never counts a skill twice."""
+        if not RAMONU_SPEED_SKILLS:
+            return 0, 0
         target = max([SPEED_SKILL_CARDS.get(int(c.get("support_card_id") or 0), 0)
                       for c in (chara or {}).get("support_card_array") or []], default=0)
         if not target:

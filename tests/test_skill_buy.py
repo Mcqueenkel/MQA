@@ -12,6 +12,7 @@ Run:
     python -m pytest tests/test_skill_buy.py
 """
 import os
+import pytest
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -325,6 +326,18 @@ def test_a_listed_skill_for_another_running_style_is_treated_as_unlisted():
 RAMONU = {"support_card_id": 30134}
 
 
+@pytest.fixture
+def ramonu_on(monkeypatch):
+    import career_bot.core.skills as skills
+    monkeypatch.setattr(skills, "RAMONU_SPEED_SKILLS", True)   # off by default since 2026-12-10
+
+
+def test_ramonu_speed_buying_is_off_by_default():
+    sb, sent = _speed_sb()
+    _, bought = sb.buy(None, _deck_state([RAMONU]), {}, force=False)
+    assert sb.speed_skill_need(_deck_state([RAMONU])) == (0, 0) and sent == []
+
+
 def _speed_sb(n=7):
     """A buyer whose skills 1..n are speed skills (own groups), cost 100 + 10 * id; 99 is not."""
     sb = _sb()
@@ -345,14 +358,14 @@ def _deck_state(cards, owned=(), sp=1000, turn=30):
     return st
 
 
-def test_ramonu_deck_buys_the_cheapest_speed_skills_until_five():
+def test_ramonu_deck_buys_the_cheapest_speed_skills_until_five(ramonu_on):
     sb, sent = _speed_sb()
     _, bought = sb.buy(None, _deck_state([RAMONU, {"support_card_id": 30028}], owned=[3]), {}, force=False)
     assert bought == 4 and sent == [[1, 2, 4, 5]]          # owns 1 of 5: the 4 cheapest others, never 99
     assert sb.speed_skill_need(_deck_state([RAMONU], owned=[3]))[1] == 0   # bought ones count as owned
 
 
-def test_ramonu_buy_waits_for_sp_and_stops_at_five():
+def test_ramonu_buy_waits_for_sp_and_stops_at_five(ramonu_on):
     sb, sent = _speed_sb()
     _, bought = sb.buy(None, _deck_state([RAMONU], sp=250), {}, force=False)
     assert sent == [[1, 2]] and bought == 2                # 110 + 120 fit in 250, 130 does not
@@ -391,7 +404,7 @@ def _hint_brain(owned=()):
     return brain, chara
 
 
-def test_speed_hints_score_extra_through_turn_42_while_short_of_five():
+def test_speed_hints_score_extra_through_turn_42_while_short_of_five(ramonu_on):
     brain, chara = _hint_brain()
     v = brain.SPEED_HINT_VALUE
     assert abs(brain._speed_hint_bonus({3}, chara, 10) - v * 0.75) < 1e-9
