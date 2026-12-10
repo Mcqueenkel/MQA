@@ -6,6 +6,8 @@ drives career decisions through scenario-specific strategies. Windows is its hom
 mode (an always-on Linux machine at home or a VPS, no screen needed) is set up step by step in
 [Setup on Linux / a VPS](#setup-on-linux--a-vps-optional) and described in full in [LINUX.md](LINUX.md).
 
+**Discord:** questions, help and updates on the MQA server: https://discord.gg/UaqaVd8USa
+
 Supported scenarios, as numbered in MQA's startup menu (the `--scenario` name is in brackets):
 
 1. MANT/Trackblazer (`mant`)
