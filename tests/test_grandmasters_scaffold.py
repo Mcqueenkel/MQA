@@ -682,6 +682,12 @@ def test_stamina_goes_last_for_a_sprinter_once_it_reaches_the_floor():
         # Junior and early Classic: Stamina last whatever it is; from turn 37 the need rule is back
         assert s._goal_stat_emphasis({"card_id": 100101, "stamina": 100, "turn": 36}, {})["stamina"] < 0.1
         assert s._goal_stat_emphasis({"card_id": 100101, "stamina": 100, "turn": 37}, {}) == {"stamina": 0.2}
+        # ...but not with a long goal before Senior (Mihono Bourbon (Alt): Kikuka Sho 3000 m, turn 44)
+        s.race_planner._goals = lambda chara: [{"kind": "race", "program_id": 2, "turn": 44}]
+        s.race_planner.program = {2: {"distance": 3000}}
+        assert s._goal_stat_emphasis({"card_id": 100101, "stamina": 100, "turn": 20}, {}) == {"stamina": 0.2}
+        s.race_planner._goals = lambda chara: [{"kind": "race", "program_id": 2, "turn": 66}]   # Senior: rule stays
+        assert s._goal_stat_emphasis({"card_id": 100101, "stamina": 100, "turn": 20}, {})["stamina"] < 0.1
     finally:
         BaseTrainingStrategy._goal_stat_emphasis = saved
 

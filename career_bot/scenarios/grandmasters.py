@@ -630,14 +630,17 @@ class GrandmastersStrategy(BaseTrainingStrategy):
         construction: it only fires once Stamina already covers every long goal."""
         stamina = int((chara or {}).get("stamina") or 0)
         card = int((chara or {}).get("card_id") or 0)
-        if card and 0 < int((chara or {}).get("turn") or 0) <= self.STAMINA_LATE_TURN:
+        if (card and 0 < int((chara or {}).get("turn") or 0) <= self.STAMINA_LATE_TURN
+                and not self._long_goals_need(chara, before_turn=49)):
+            # Not for a trainee with a long goal in Junior/Classic: Mihono Bourbon (Alt) failed Kikuka
+            # Sho (3000 m, turn 44) at 212-283 Stamina in 3 of 4 careers on 2026-12-13.
             return dict(self.SPRINT_EMPHASIS)
         floor = self.STAMINA_FLOOR if self._short_goals(card) else self._long_goals_need(chara)
         if floor and stamina >= floor:
             return dict(self.SPRINT_EMPHASIS)
         return super()._goal_stat_emphasis(chara, preset)
 
-    def _long_goals_need(self, chara):
+    def _long_goals_need(self, chara, before_turn=None):
         """Highest Stamina need (RacePlanner.STAMINA_NEED_BANDS) over the career's race goals longer
         than 2400 m, or 0 when it has none (a middle-distance trainee: no evidence, order unchanged)."""
         planner = getattr(self, "race_planner", None)
@@ -645,7 +648,7 @@ class GrandmastersStrategy(BaseTrainingStrategy):
             return 0
         need = 0
         for g in planner._goals(chara) or []:     # every goal of the career, not filtered by turn
-            if g.get("kind") != "race":
+            if g.get("kind") != "race" or (before_turn and int(g.get("turn") or 0) >= before_turn):
                 continue
             pid = int(g.get("program_id") or ((g.get("program_ids") or [0])[0]) or 0)
             dist = int((planner.program.get(pid) or {}).get("distance") or 0)
