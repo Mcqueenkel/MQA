@@ -329,13 +329,13 @@ RAMONU = {"support_card_id": 30134}
 @pytest.fixture
 def ramonu_on(monkeypatch):
     import career_bot.core.skills as skills
-    monkeypatch.setattr(skills, "RAMONU_SPEED_SKILLS", True)   # off by default since 2026-12-10
+    monkeypatch.setattr(skills, "RAMONU_SPEED_SKILLS", True)   # whatever the env says
 
 
-def test_ramonu_speed_buying_is_off_by_default():
+def test_ramonu_speed_buying_is_on_by_default():
     sb, sent = _speed_sb()
     _, bought = sb.buy(None, _deck_state([RAMONU]), {}, force=False)
-    assert sb.speed_skill_need(_deck_state([RAMONU])) == (0, 0) and sent == []
+    assert bought == 5 and sent == [[1, 2, 3, 4, 5]]
 
 
 def _speed_sb(n=7):

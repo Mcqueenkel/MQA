@@ -25,9 +25,9 @@ DISTANCE_TAGS_ALL = frozenset(DISTANCE_TAG_KEYS.values())
 # "that increases speed", up to a cap: card id -> that cap. Only Mejiro Ramonu SSR has it
 # (+4% each, up to 5), so its decks buy speed skills during the run until the cap is owned.
 SPEED_SKILL_CARDS = {30134: 5}
-# Off since 2026-12-10 (user's call): no early speed-skill buying and no speed-hint bonus in training.
-# SWEEPY_RAMONU_SPEED_SKILLS=1 turns it back on.
-RAMONU_SPEED_SKILLS = os.environ.get("SWEEPY_RAMONU_SPEED_SKILLS") == "1"
+# Always on (user's fixed rule, 2026-12-10): own all 5 before Classic-year summer (turn 37).
+# SWEEPY_RAMONU_SPEED_SKILLS=0 turns off the early buying and the speed-hint bonus in training.
+RAMONU_SPEED_SKILLS = os.environ.get("SWEEPY_RAMONU_SPEED_SKILLS") != "0"
 # Never buy the trainee's own awakening golds (the bases of its evolved skills, e.g. Oguri Cap (Alt)'s
 # Gourmand / Innate Experience), by hint or at full price: user's call 2026-12-10.
 # SWEEPY_NO_AWAKENING_GOLDS=0 buys them again.
