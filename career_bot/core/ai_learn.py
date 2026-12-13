@@ -50,7 +50,8 @@ TRAINING_ADJ_CLAMP = 0.05
 # Files inside the AI directory the brain is allowed to contain.
 EXPERIENCE_NAME = "experience.jsonl"
 MODELS_NAME = "models.json"
-_ALLOWED_BRAIN_FILES = {EXPERIENCE_NAME, MODELS_NAME}
+# The last two are the Grandmasters value model (value_model.py imports this module, so by name).
+_ALLOWED_BRAIN_FILES = {EXPERIENCE_NAME, MODELS_NAME, "vm_careers.jsonl", "value_model.json"}
 
 
 # --- internal helpers ---------------------------------------------------------
@@ -913,7 +914,7 @@ def _decrypt_brain(blob: bytes, password: Any) -> bytes:
 
 
 def export_brain(base_dir: Any, password: Any) -> str:
-    """Seal the AI brain (experience.jsonl + models.json) into an OWNER-ONLY
+    """Seal the AI brain (every file in _ALLOWED_BRAIN_FILES) into an OWNER-ONLY
     encrypted file ``uma_runtime/ai_backups/ai-brain-<timestamp>.aibrain``.
 
     Requires the owner's password; the output is AES-256-GCM ciphertext that only

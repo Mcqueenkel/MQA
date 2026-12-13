@@ -86,6 +86,9 @@ TUNABLE_KEYS = (
     "unity_wit_over_rest", "unity_wit_rest_max",
     "grand_live_wit_over_rest", "grand_live_wit_rest_max",
     "grandmasters_wit_over_rest", "grandmasters_wit_rest_max",
+    # Grandmasters experiment knobs (career_sim p148, off unless set): goddess outings' target turn,
+    # and a Stamina floor before a Tokyo Yushun / Japanese Oaks goal (+ its weight per Stamina point).
+    "grandmasters_outing_target", "grandmasters_pre_derby_stamina", "grandmasters_pre_derby_weight",
     # ---- SCENARIO-SPECIFIC KNOBS -------------------------------------------------------------
     # Everything below is read by exactly one scenario. They MUST be listed here even though the
     # scenario reads them straight off the preset: serialize_preset drops any key it does not know,

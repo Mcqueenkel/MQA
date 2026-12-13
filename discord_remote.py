@@ -61,23 +61,25 @@ def load_config(path=CONFIG_PATH):
     return cfg
 
 
-def build_run_body(session, preset, runs, burn_clocks=False, finish=False):
-    """The /api/career/run body, mirroring startCareer() in public/app.js."""
+def build_run_body(session, preset, runs, burn_clocks=False, finish=False, friend_pref=(), follow=False):
+    """The /api/career/run body, mirroring startCareer() in public/app.js. friend_pref = ranked
+    support card ids: MQA borrows the best offered one before every start (no friend pick needed)."""
     body = {"preset_name": preset, "max_steps": 2500, "burn_clocks": burn_clocks,
-            "run_count": runs, "finish_career": finish}
+            "run_count": runs, "finish_career": finish,
+            "friend_pref": [int(c) for c in friend_pref], "follow_lender": bool(follow)}
     if (((session.get("account") or {}).get("career")) or {}).get("active"):
         return body   # MQA resumes the live career; the scenario is locked server-side
     sel = session.get("selection") or {}
     trainee, deck, friend = sel.get("trainee"), sel.get("deck"), sel.get("friend")
     vets, guest = sel.get("veterans") or [], sel.get("guestParent")
-    if not (trainee and deck and friend and len(vets) >= (1 if guest else 2)):
+    if not (trainee and deck and (friend or friend_pref) and len(vets) >= (1 if guest else 2)):
         raise MQAError("MQA has no full selection yet (trainee, deck, friend, 2 parents). Pick them once "
                        "in the MQA web UI on the laptop; they're reused from then on.")
     return {**body,
             "card_id": int(trainee["id"]),
             "support_card_ids": [int(c["id"]) for c in deck.get("cards") or []],
-            "friend_viewer_id": int(friend["viewer_id"]),
-            "friend_card_id": int(friend["support_card_id"]),
+            "friend_viewer_id": int(friend["viewer_id"]) if friend else 0,
+            "friend_card_id": int(friend["support_card_id"]) if friend else 0,
             "parent_id_1": int(vets[0]["instance_id"]),
             # A borrowed guest parent takes the 2nd slot through the rental fields.
             "parent_id_2": 0 if guest else int(vets[1]["instance_id"]),

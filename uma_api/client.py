@@ -1823,6 +1823,12 @@ class UmaClient:
         return self.call('friend/search', {'friend_viewer_id': int(friend_viewer_id),
                                            'deleted_response_type': 0})
 
+    def friend_follow(self, friend_viewer_id):
+        # Follow another player (UmaPS capture 0028_friend_follow: request {friend_viewer_id}, reply
+        # {friend_data: {friend_viewer_id, state, follow_time, follower_time}}). Followed players'
+        # cards are offered first in pre_single_mode's borrow list.
+        return self.call('friend/follow', {'friend_viewer_id': int(friend_viewer_id)})
+
     def start_career(self, card_id, support_card_ids, friend_viewer_id, friend_card_id,
                      parent_id_1, parent_id_2, scenario_id, deck_id=1, use_tp=30,
                      tp_info=None, current_money=0, succession_rank_point=0,

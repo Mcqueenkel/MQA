@@ -377,6 +377,28 @@ def normalize_card_name(name):
     return re.sub(r'[^a-z0-9]+', '', re.sub(r'\([^)]*\)', '', str(name or '').lower()))
 
 
+def pick_friend(offered, pref, support_ids, trainee_id):
+    """Best offered lender for a ranked card list: (viewer_id, card_id, rank) or None.
+    offered = {viewer_id: support_card_data row}. Lower rank = better; ties go to the higher limit
+    break. Cards already in the deck, or the same character as a deck card or the trainee, are
+    skipped (the game refuses those starts)."""
+    taken = {normalize_card_name(support_map.get(str(int(c)), {}).get('name')) for c in support_ids}
+    taken.add(normalize_card_name(chara_map.get(str(int(trainee_id or 0)), '')))
+    taken.discard('')
+    rank = {int(c): i for i, c in enumerate(pref)}
+    best = None
+    for vid, row in offered.items():
+        card = int(row.get('support_card_id') or 0)
+        if card not in rank or card in {int(c) for c in support_ids}:
+            continue
+        if normalize_card_name(support_map.get(str(card), {}).get('name')) in taken:
+            continue
+        key = (rank[card], -int(row.get('limit_break_count') or 0))
+        if best is None or key < best[0]:
+            best = (key, int(vid), card)
+    return (best[1], best[2], best[0]) if best else None
+
+
 def validate_start_selection(req):
     support_ids = [int(card_id) for card_id in req.support_card_ids]
     friend_card_id = int(req.friend_card_id)
@@ -1134,6 +1156,11 @@ class RunCareerRequest(BaseModel):
     # Pick both parents from the fresh roster before every start (career_bot/core/parent_pick.py);
     # parent_id_* and rental_* are then ignored.
     auto_parents: bool = False
+    # Borrowed card: pick the best OFFERED lender before every start by this ranked list of support
+    # card ids (pick_friend); empty = keep friend_viewer_id/friend_card_id. follow_lender = follow
+    # the lender afterwards so their card is offered first next time.
+    friend_pref: list[int] = []
+    follow_lender: bool = False
     scenario_id: int = 0
     deck_id: int = 1
     use_tp: int = 30
@@ -1660,10 +1687,11 @@ def start_career_from_request(req):
     # state (resume a live career, close out a finished/terminal slot, else fresh-start),
     # so the flag must not short-circuit it. Left as a no-op on purpose: the live state decides.
 
-    if not req.friend_viewer_id or not req.friend_card_id:
+    friend_pref = [int(c) for c in (getattr(req, 'friend_pref', None) or [])]
+    if not friend_pref and (not req.friend_viewer_id or not req.friend_card_id):
         return {"success": False, "detail": "Friend support card is required"}
-    
-    selection_error = validate_start_selection(req)
+
+    selection_error = None if friend_pref else validate_start_selection(req)
     if selection_error:
         return {"success": False, "detail": selection_error}
 
@@ -1783,6 +1811,7 @@ def start_career_from_request(req):
 
     pre_decks = []
     offered_friends = {}
+    friend_states = {}   # lender viewer_id -> friend_state (0 = not followed)
     pre_guests = []
     try:
         # Do NOT exclude the chosen friend here -- exclude_viewer_id_array means "don't offer
@@ -1798,9 +1827,46 @@ def start_career_from_request(req):
         fsc = pdata.get('friend_support_card_data') or pdata
         for row in fsc.get('support_card_data_array') or []:
             offered_friends[int(row.get('viewer_id') or 0)] = row
+        for u in fsc.get('summary_user_info_array') or []:
+            friend_states[int(u.get('viewer_id') or 0)] = int(u.get('friend_state') or 0)
         dna_sleep(0.5, 1.5)
     except Exception:
         pass
+
+    if friend_pref and offered_friends:
+        # Reroll (like the live client) until the top card at full limit break is offered, or 8 batches.
+        pick = pick_friend(offered_friends, friend_pref, req.support_card_ids, req.card_id)
+        seen = set(offered_friends)
+        for _ in range(8):
+            if pick and pick[2] == (0, -4):
+                break
+            try:
+                rl = (active_client.friend_support_card_reload(sorted(seen)) or {}).get('data') or {}
+            except Exception as reroll_exc:
+                print(f"friend reroll failed (non-fatal): {reroll_exc}", flush=True)
+                break
+            rows = rl.get('support_card_data_array') or []
+            if not rows:
+                break
+            for row in rows:
+                offered_friends[int(row.get('viewer_id') or 0)] = row
+                seen.add(int(row.get('viewer_id') or 0))
+            for u in rl.get('summary_user_info_array') or []:
+                friend_states[int(u.get('viewer_id') or 0)] = int(u.get('friend_state') or 0)
+            pick = pick_friend(offered_friends, friend_pref, req.support_card_ids, req.card_id)
+            dna_sleep(0.4, 0.9)
+        if pick:
+            req.friend_viewer_id, req.friend_card_id = pick[0], pick[1]
+            row = offered_friends[pick[0]]
+            print(f"[friend] borrowing card {pick[1]} (limit break {row.get('limit_break_count')}, choice "
+                  f"#{pick[2][0] + 1} of {len(friend_pref)}) from {pick[0]}", flush=True)
+        elif not req.friend_viewer_id:
+            return {"success": False, "detail": f"No offered friend card matches friend_pref {friend_pref}"}
+        else:
+            print(f"[friend] no offered card matches friend_pref; keeping card {req.friend_card_id}", flush=True)
+        selection_error = validate_start_selection(req)
+        if selection_error:
+            return {"success": False, "detail": selection_error}
 
     # The friend card sent in start_chara must be in the server's currently-OFFERED set
     # (batches of 10; the live client rerolls with an accumulating exclude list until the
@@ -1856,6 +1922,14 @@ def start_career_from_request(req):
         # Live-client step right after a successful start (capture 20260702_005444 msg 0011):
         # support_card_deck/change_party saves the deck lineups, with the deck just used updated
         # to the cards actually started with. Best-effort -- must never fail the start.
+        lender = int(req.friend_viewer_id or 0)
+        if getattr(req, 'follow_lender', False) and lender and friend_states.get(lender, 1) == 0:
+            try:
+                active_client.friend_follow(lender)
+                friend_states[lender] = 1
+                print(f"[friend] followed lender {lender}", flush=True)
+            except Exception as follow_exc:   # follow cap reached etc. -- never fails the start
+                print(f"[friend] follow {lender} failed (non-fatal): {follow_exc}", flush=True)
         if not pre_decks:
             return
         try:
@@ -2438,7 +2512,8 @@ async def login(req: LoginRequest):
                     'id': sid, 
                     'name': info['name'], 
                     'type': display_support_type(info['type']),
-                    'rarity': info['rarity']
+                    'rarity': info['rarity'],
+                    'limit_break_count': s.get('limit_break_count')
                 })
             else:
                 supports.append({
@@ -2557,6 +2632,21 @@ async def update_selection(req: UISelectionRequest):
     global active_selection
     active_selection = req.selection
     return {"success": True}
+
+class FollowRequest(BaseModel):
+    viewer_id: int
+
+
+@app.post("/api/friend/follow")
+async def follow_friend(req: FollowRequest):
+    if not active_client:
+        return {"success": False, "detail": "Not logged in"}
+    try:
+        res = await asyncio.to_thread(active_client.friend_follow, req.viewer_id)
+        return {"success": True, "friend_data": ((res or {}).get('data') or {}).get('friend_data')}
+    except Exception as e:
+        return {"success": False, "detail": str(e)}
+
 
 @app.post("/api/logout")
 async def logout():

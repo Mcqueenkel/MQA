@@ -41,7 +41,17 @@ from career_bot.core.ai_learn import _atomic_write_json, _read_jsonl
 
 RATES = [0.5, 0.8, 1.0, 1.3, 1.6, 1.8, 2.1, 2.4, 2.6, 2.8, 2.9, 3.0, 3.1, 3.3, 3.4, 3.5,
          3.9, 4.1, 4.2, 4.3, 5.2, 5.5, 6.6, 6.8]          # per point, 50-point blocks up to 1200
-ABOVE_1200 = 9.9
+# Above 1200 the game's rate climbs from 7.9 to 18.2 per point in 10-point steps (UmaPS
+# rating_formula._R2, which matches real rank_score exactly); a flat 9.9 here overvalued Wit just
+# past 1200 and undervalued Speed past ~1400. ABOVE_1200[k] = value of points 1201..1200+k.
+_R2 = [79, 80, 81, 83, 84, 85, 86, 88, 89, 90, 92, 93, 94, 96, 97, 98, 100, 101, 102, 103, 105,
+       106, 107, 109, 110, 111, 113, 114, 115, 117, 118, 119, 121, 122, 123, 124, 126, 127, 128,
+       130, 131, 132, 134, 135, 136, 138, 139, 140, 141, 143, 144, 145, 147, 148, 149, 151, 152,
+       153, 155, 156, 157, 159, 160, 161, 162, 164, 165, 166, 168, 169, 170, 172, 173, 174, 176,
+       177, 178, 179, 181, 182, 182]
+ABOVE_1200 = [0.0]
+for _c in range(1201, 2001):
+    ABOVE_1200.append(ABOVE_1200[-1] + _R2[0 if _c <= 1209 else 1 if _c <= 1219 else (_c - 1200) // 10] / 10)
 QS = 9
 SP_VALUE = 2.0
 ENERGY_VALUE = 1.0
@@ -87,7 +97,10 @@ def G(x):
             return total
         total += (min(x, hi) - lo) * rate
         lo = hi
-    return total + max(0.0, x - 1200) * ABOVE_1200
+    k = min(x, 2000.0) - 1200
+    i = int(k)
+    part = ABOVE_1200[i] + (k - i) * (ABOVE_1200[min(i + 1, 800)] - ABOVE_1200[i])
+    return total + part + max(0.0, x - 2000) * 18.2
 
 
 def key_of(card_id, support_ids):

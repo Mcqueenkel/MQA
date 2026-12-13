@@ -144,12 +144,20 @@ def cmd_start(a):
             raise
         raise MQAError("MQA is running but not logged in yet: log in first.")
     try:
-        body = build_run_body(session, a.preset, a.runs, a.burn_clocks, a.finish)
+        pref = [int(c) for c in (a.friend_pref or "").replace(" ", "").split(",") if c]
+        body = build_run_body(session, a.preset, a.runs, a.burn_clocks, a.finish, pref, a.follow)
     except RemoteError as e:
         raise MQAError(str(e))
     call(a.url, "POST", "/api/career/run", body, timeout=600)
     r = runner(a.url)
     return r if a.json else f"Started {a.preset}, {'until stopped' if a.runs == 0 else f'{a.runs} career(s)'}.\n" + show_status(r, 3)
+
+
+def cmd_follow(a):
+    r = call(a.url, "POST", "/api/friend/follow", {"viewer_id": a.viewer_id})
+    if not r.get("success"):
+        raise MQAError(r.get("detail") or "follow failed")
+    return r if a.json else f"Following {a.viewer_id}."
 
 
 def _simple(path, msg):
@@ -194,10 +202,13 @@ def build_parser():
     sub.add_parser("presets").set_defaults(fn=cmd_presets)
     s = sub.add_parser("log"); s.add_argument("-n", type=int, default=30); s.set_defaults(fn=cmd_log)
     s = sub.add_parser("history"); s.add_argument("-n", type=int, default=10); s.set_defaults(fn=cmd_history)
+    s = sub.add_parser("follow"); s.add_argument("viewer_id", type=int); s.set_defaults(fn=cmd_follow)
     s = sub.add_parser("start")
     s.add_argument("--preset", required=True)
     s.add_argument("--runs", type=int, default=1, help="careers to run; 0 = until stopped")
     s.add_argument("--finish", action="store_true", help="finish the career at the end (UI FINISH)")
+    s.add_argument("--friend-pref", help="ranked support card ids, e.g. 30101,30052: borrow the best offered one each career")
+    s.add_argument("--follow", action="store_true", help="follow each lender so their card is offered first next time")
     s.add_argument("--burn-clocks", action="store_true", help="spend clocks on lost races")
     s.set_defaults(fn=cmd_start)
     sub.add_parser("stop").set_defaults(fn=_simple("/api/career/runner/stop", "Stop sent: MQA stops between API calls."))

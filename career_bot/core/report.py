@@ -210,7 +210,6 @@ def add_decision(report, state, decision):
     turn["current_command"] = payload
     turn["selected_action"] = getattr(decision, "action", "")
     turn["decision_reason"] = getattr(decision, "reason", "")
-    turn["current_action_taken"] = getattr(decision, "action", "")
     # selected_action keeps only the LAST decision, so a Grand Live concert (or the final finish)
     # hid the race/training done earlier that turn. Keep every non-event decision in order.
     action = getattr(decision, "action", "")
@@ -262,8 +261,9 @@ def write_report(report, output_dir):
             return obj.hex()
         return str(obj)
 
+    # Compact JSON: about half the size of indent=2 (view with `python -m json.tool <file>`).
     with open(path, "w", encoding="utf-8") as f:
-        json.dump(report, f, ensure_ascii=False, indent=2, default=_json_default)
+        json.dump(report, f, ensure_ascii=False, separators=(",", ":"), default=_json_default)
     
     latest = output_dir / "latest_career_log.json"
     try:

@@ -282,29 +282,25 @@ def test_wisdom_is_used_once_on_a_training_turn():
         assert s.next_decision(ready, {}).action == "command"
         assert _strategy().next_decision(_state(30, spirits=[1]), {}).action == "command"
     with _Base(Decision("race", {"program_id": 1, "current_turn": 30}, "")):
-        assert _strategy().next_decision(ready, {}).action == "race"       # not spent on a race turn
+        assert _strategy().next_decision(ready, {}).action == "venus_spirit_use"   # before a race too
 
 
-def test_darley_is_spent_before_a_goal_race_on_a_closing_race_turn():
+def test_any_wisdom_is_spent_before_a_race_and_a_refusal_there_only_stops_race_turns():
     goal_race = Decision("race", {"program_id": 1, "current_turn": 72}, "")
 
-    def at_72(goddess):
-        st = _state(72)
+    def at(turn, goddess):
+        st = _state(turn)
         st["data"]["venus_data_set"]["spirit_info_array"] = [{"spirit_num": 15, "spirit_id": goddess}]
         return st
-    darley = {"spirit_info_array": [{"spirit_num": 15, "spirit_id": DARLEY}]}
-    s = _strategy()
-    with _Base(goal_race):                                   # flag off (the default): the old behaviour
-        assert _strategy().next_decision(at_72(DARLEY), {}).action == "race"
-        assert s._wisdom_timing(darley, 20, 1)[0] is True and s._wisdom_timing(darley, 21, 1)[0] is False
-    saved, gm.darley_test = gm.darley_test, lambda: True
-    try:
-        with _Base(goal_race):
-            assert _strategy().next_decision(at_72(DARLEY), {}).action == "venus_spirit_use"
-            assert _strategy().next_decision(at_72(GODOLPHIN), {}).action == "race"    # training effect: no use
-        assert s._wisdom_timing(darley, 19, 1)[0] is False and s._wisdom_timing(darley, 18, 1)[0] is True
-    finally:
-        gm.darley_test = saved
+    with _Base(goal_race):
+        for goddess in (DARLEY, GODOLPHIN, BYERLEY):
+            assert _strategy().next_decision(at(72, goddess), {}).action == "venus_spirit_use"
+        s = _strategy()
+        d = s.next_decision(at(70, DARLEY), {})
+        s.mark_decision_handled(d)                                          # refused before the race
+        assert s.next_decision(at(71, DARLEY), {}).action == "race"        # no more race-turn uses
+    with _Base(TRAIN):
+        assert s.next_decision(at(71, DARLEY), {}).action == "venus_spirit_use"    # training turns still
 
 
 def test_oguri_runs_osaka_hai_and_victoria_mile_before_summer():
@@ -529,15 +525,26 @@ def test_a_key_slot_fragment_of_the_planned_colour_scores_like_a_deck_card():
     assert s.steering_score(data["venus_data_set"], 5, B, False) == 0.0
 
 
-def test_darley_waits_for_the_closing_race_and_replaces_a_rest():
+def test_a_ready_wisdom_is_never_held():
     s = _strategy()
     vds = _vds({DARLEY: 0, GODOLPHIN: 1, BYERLEY: 1}, [R] * 8, held=DARLEY)
-    assert s._wisdom_timing(vds, 22, 1)[0] is False          # race on 24: hold
-    assert s._wisdom_timing(vds, 24, 1) == (True, "Darley's Wisdom on the race turn")
-    assert s._wisdom_timing(vds, 12, 7) == (True, "Darley's Wisdom instead of a rest")
-    assert s._wisdom_timing(vds, 12, 3)[0] is False          # recreation keeps it
+    for turn, ctype in ((22, 1), (24, 1), (12, 7), (12, 3)):    # before a closing race, rest, outing
+        assert s._wisdom_timing(vds, turn, ctype)[0] is True
     blue = _vds({}, [B] * 8, held=GODOLPHIN)
-    assert s._wisdom_timing(blue, 22, 1)[0] is True and s._wisdom_timing(blue, 22, 7)[0] is False
+    assert s._wisdom_timing(blue, 22, 1)[0] is True and s._wisdom_timing(blue, 22, 3)[0] is True
+    assert s._wisdom_timing(blue, 22, 7)[0] is False             # rest: _instead_of_rest pairs it with Wit
+
+
+def test_fragment_type_breaks_a_tie_toward_speed_power_wit():
+    assert [gm.spirit_type(i) for i in (1, 3, 5, 6, 9, 13, 17, 22, 7, 9040)] == [1, 3, 5, 6, 1, 5, 1, 6, 0, 0]
+    s = _strategy()
+    data, chara = _cmd_state(5, [B, B], {101: B, 102: B + 1})    # blue Speed vs blue Stamina
+    saved, BaseTrainingStrategy._score_command = BaseTrainingStrategy._score_command, lambda *a: 0.0
+    try:
+        score = lambda cid: s._score_command({"command_type": 1, "command_id": cid}, data, chara, {})
+        assert abs(score(101) - score(102) - s.FRAGMENT_TYPE_WEIGHT[1]) < 1e-9
+    finally:
+        BaseTrainingStrategy._score_command = saved
 
 
 def _outing_chara(mood, done=(), card_step=0):
@@ -564,15 +571,17 @@ def test_ancestor_outing_on_a_mood_drop_and_by_the_deadline():
     done = _outing_chara(5, done=(DARLEY, GODOLPHIN, BYERLEY), card_step=2)
     assert s._scheduled_recreation(enabled, 66, done, preset) is None
     assert s._scheduled_recreation(enabled, 72, _outing_chara(1), preset) is None   # past 72
-    # Goal races eat free turns: 4 outings at turn 50 are forced once goals fill 51-71.
+    # Planned against turn 36: goal races eat free turns, so 4 outings at turn 25 are forced once
+    # goals fill 26-35; from 36 on any outing left is taken.
     class _Planner:
         def _goals(self, chara):
-            return [{"kind": "race", "turn": t} for t in range(51, 72) if t not in (55, 66)]
+            return [{"kind": "race", "turn": t} for t in range(26, 36) if t not in (30, 33)]
     s._gm_moods = {}
     four = _outing_chara(5, done=(DARLEY,))       # Godolphin, Byerley + 2 card steps
-    assert s._scheduled_recreation(enabled, 50, four, preset) is None
-    s.race_planner = _Planner()
+    assert s._scheduled_recreation(enabled, 25, four, preset) is None
     assert s._scheduled_recreation(enabled, 50, four, preset)["select_id"] == GODOLPHIN
+    s.race_planner = _Planner()
+    assert s._scheduled_recreation(enabled, 25, four, preset)["select_id"] == GODOLPHIN
 
 
 def test_wit_training_gets_its_bonus():

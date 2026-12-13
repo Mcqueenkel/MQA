@@ -25,6 +25,8 @@ from career_bot.scenarios.mant_items import MantItemManager, ITEM_NAMES, SHOP_IT
 
 from career_bot.core.report import (new_report, add_event, add_api_call, add_decision, finish_report,
                                     write_report, set_error, capture_career_identity, add_race, get_turn)
+# check_event payout row (see _log_event_payout)
+_PAYOUT_KEYS = ("speed", "stamina", "power", "guts", "wiz", "skill_point", "vital", "max_vital", "motivation", "fans")
 from career_bot.core.delay import dna_sleep, dna_gauss, backoff_sleep, use_dna
 from career_bot.core import notify
 from career_bot.core import ai_learn, value_model
@@ -188,6 +190,9 @@ class CareerRunner:
                     "race_entered": bool(vds.get("race_start_info")),
                     "target_goddess": _gm_target(vds, int(chara.get("turn") or 0)),
                     "unchecked_events": [e.get("event_id") for e in (d.get("unchecked_event_array") or [])],
+                    # For the UmaPS simulator: the live conditions (102 = Pure Passion of goddess card
+                    # 30137); per-event payouts are in turn["events"] (check_event rows).
+                    "effects": list(chara.get("chara_effect_id_array") or []),
                     "commands": [[c.get("command_type"), c.get("command_id"), c.get("is_enable")]
                                  for c in ((d.get("home_info") or {}).get("command_info_array") or [])],
                 }
@@ -229,6 +234,7 @@ class CareerRunner:
             # snapshot is taken at turn START (before the finale buy), so the notify
             # embed would otherwise report the pre-dump SP. Captured at finish below.
             self._final_skill_point = None
+            self._final_skills = None     # {"from": "finish"|"post_dump", "skill_array": [{skill_id, level}]}
             # Climax stat-gain capture: per-climax-turn "before" stats + which were already logged.
             # Reset each career so loop runs don't carry over.
             self._climax_before = {}
@@ -753,7 +759,7 @@ class CareerRunner:
                 
                 if decision.action == "event":
                     try:
-                        state = self._event(client, strategy, decision.payload)
+                        state = self._event(client, strategy, {**decision.payload, "_before": state.get("data") or {}})
                     except Exception as exc:
                         if _is_desync(exc):
                             state = self._fresh_career_state(client, strategy)
@@ -851,6 +857,8 @@ class CareerRunner:
                             decision.payload,
                             self.status.get("scenario_id"),
                         )
+                        if int(decision.payload.get("command_type") or 0) == 1:
+                            self._debug_training_result(before_command_state, state, decision.payload)
                         data = state.get("data") or {}
                         if data.get("unchecked_event_array"):
                             state = self._drain_events(client, strategy, state)
@@ -891,7 +899,7 @@ class CareerRunner:
                         # go in before the race instead of after it (50/50 careers raced it with
                         # only the unique skill). The finish dump still spends what races add.
                         state = self._drain_events(client, strategy, state, limit=50)
-                        state = self._buy_skills(client, state, preset, True)
+                        state = self._buy_skills(client, state, preset, True, phase="pre_race")
                     state = self._race(client, state, preset, decision.payload)
                 elif decision.action == "race_progress":
 
@@ -951,6 +959,7 @@ class CareerRunner:
                     final_chara = (state.get("data") or {}).get("chara_info") or {}
                     if final_chara.get("skill_point") is not None:
                         self._final_skill_point = int(final_chara.get("skill_point") or 0)
+                        self._final_skills = {"from": "post_dump", "skill_array": final_chara.get("skill_array") or []}
 
                     # Climax-3 resolved here: stats are final (post-event drain above), SP from the
                     # pre-dump snapshot. Hammer use is still detected via the consumed-item count.
@@ -1128,6 +1137,9 @@ class CareerRunner:
         try:
             # res['data'] (single level) per the live 1.32.8 capture -- NOT res['data']['data'].
             sfc = ((state or {}).get("data") or {}).get("single_mode_finish_common") or {}
+            fci = sfc.get("chara_info") or {}
+            if fci.get("skill_point") is not None:
+                self._final_skill_point = int(fci["skill_point"])    # after evolutions too
             tcid = sfc.get("trained_chara_id")
             for row in sfc.get("trained_chara") or []:
                 if row.get("trained_chara_id") == tcid:
@@ -1135,6 +1147,7 @@ class CareerRunner:
                     self._notify_factor_ids = [f.get("factor_id") for f in (row.get("factor_info_array") or []) if f.get("factor_id")]
                     self._notify_rank = int(row.get("rank") or 0)
                     self._notify_rank_score = int(row.get("rank_score") or 0)
+                    self._final_skills = {"from": "finish", "skill_array": row.get("skill_array") or []}
                     return
         except Exception:
             pass
@@ -1208,6 +1221,10 @@ class CareerRunner:
             "final_stats": final,
             "stat_total": sum(final.values()),
             "skill_point_left": int(final_sp) if final_sp is not None else None,
+            # the trained uma's own skills (finish = the factor_select confirm's trained_chara row,
+            # post_dump = chara_info after the last purchase): what rank_score counts
+            "final_skill_array": (getattr(self, "_final_skills", None) or {}).get("skill_array"),
+            "final_skills_from": (getattr(self, "_final_skills", None) or {}).get("from"),
             "skills_bought": skills_bought,
             "fans": int(stats.get("fans") or 0),
             "races": actions.get("race", 0),
@@ -1610,22 +1627,26 @@ class CareerRunner:
                 skip_reason = "unaffordable"
             elif not skip_reason and not selected_flag:
                 skip_reason = "rule_rejected"
-            result.append({
+            row = {
                 "skill_id": skill_id,
                 "group_id": int((resolved or {}).get("group_id") or tip.get("group_id") or 0),
                 "tip_rarity": int((resolved or {}).get("tip_rarity") or tip.get("rarity") or 0),
                 "hint_level": int((resolved or {}).get("hint_level") or tip.get("level") or 0),
-                "candidate_skill_ids": (resolved or {}).get("candidate_skill_ids") or [],
                 "name": (resolved or {}).get("resolved_name") or "",
                 "cost": cost,
-                "affordable": cost <= points,
-                "owned_group": (resolved or {}).get("skip_reason") == "owned_group",
                 "known": bool((resolved or {}).get("master_exists")),
-                "failed_scope": (resolved or {}).get("failed_scope"),
                 "selected": selected_flag,
                 "resolution_reason": (resolved or {}).get("resolution_reason") or "",
                 "skip_reason": skip_reason,
-            })
+            }
+            # Log size: affordable (= cost <= skill_point) and owned_group (= skip_reason) are
+            # derivable; candidate_skill_ids / failed_scope only when they say something.
+            cands = (resolved or {}).get("candidate_skill_ids") or []
+            if cands != [skill_id]:
+                row["candidate_skill_ids"] = cands
+            if (resolved or {}).get("failed_scope") is not None:
+                row["failed_scope"] = resolved["failed_scope"]
+            result.append(row)
         return result
 
     # params_inc_dec_info_array target_type -> readable name (10 = energy, 30 = skill points).
@@ -1649,7 +1670,18 @@ class CareerRunner:
           hints    -- tips_event_partner_array (the '!' skill-hint bonus). Omitted when empty.
           gains    -- params_inc_dec_info_array as {stat: value}, including energy and skill points:
                       the actual yield the score is built from.
+          bonus_gains -- the scenario's own per-command yield the client adds on top (Grandmasters
+                      venus_data_set, Unity team_data_set, Grand Live live_data_set, MANT
+                      free_data_set). Kept apart from gains: value_model trains on gains == what the
+                      scorer reads (home_info only). Full yield = gains + bonus_gains.
         """
+        bonus = {}
+        for key, block in data.items():
+            if key.endswith("_data_set") and isinstance(block, dict):
+                for b in block.get("command_info_array") or []:
+                    g = self._gain_dict(b.get("params_inc_dec_info_array"))
+                    if g:
+                        bonus[b.get("command_id")] = g
         board = []
         for c in ((data.get("home_info") or {}).get("command_info_array") or []):
             row = {"command_type": c.get("command_type"), "command_id": c.get("command_id"),
@@ -1661,15 +1693,49 @@ class CareerRunner:
             hints = [int(p) for p in (c.get("tips_event_partner_array") or [])]
             if hints:
                 row["hints"] = hints
-            gains = {}
-            for g in (c.get("params_inc_dec_info_array") or []):
-                name = self._GAIN_NAMES.get(int(g.get("target_type") or 0))
-                if name:
-                    gains[name] = int(g.get("value") or 0)
+            gains = self._gain_dict(c.get("params_inc_dec_info_array"))
             if gains:
                 row["gains"] = gains
+            if c.get("command_id") in bonus:
+                row["bonus_gains"] = bonus[c.get("command_id")]
             board.append(row)
         return board
+
+    def _gain_dict(self, arr):
+        gains = {}
+        for g in arr or []:
+            name = self._GAIN_NAMES.get(int(g.get("target_type") or 0))
+            if name:
+                gains[name] = gains.get(name, 0) + int(g.get("value") or 0)
+        return gains
+
+    def _debug_training_result(self, before_state, after_state, payload):
+        """What exec_command actually applied, for diffing against the board's gains + bonus_gains.
+        command_result.result_state: 1 = failed (event 400000043/44 or the chara's 501xxx713/714
+        follows; its stat/mood penalty lands when that event drains, NOT in this delta), 2 = success,
+        10 = seen at 100 energy only (logged raw). before_state is post-item, pre-exec."""
+        before = self._turn_stats(((before_state or {}).get("data") or {}).get("chara_info") or {})
+        data = (after_state or {}).get("data") or {}
+        after = self._turn_stats(data.get("chara_info") or {})
+        if not before or not after:
+            return
+        rs = int((data.get("command_result") or {}).get("result_state") or 0)
+        # the board this training was picked from: the turn row's server_command_board is the LAST
+        # snapshot of the turn (on T24/48/72 the post-training one, before the GM race)
+        cid = int(payload.get("command_id") or 0)
+        picked = next((row for row in self._debug_command_board((before_state or {}).get("data") or {})
+                       if row.get("command_id") == cid), {})
+        self._debug("turn", None, {
+            "turn": int(payload.get("current_turn") or 0),
+            "training_result": {
+                "command_id": cid,
+                "expected": {k: picked[k] for k in ("gains", "bonus_gains") if k in picked},
+                "result_state": rs,
+                "failed": rs == 1,
+                "gains_applied": {("energy" if k == "hp" else k): after[k] - before[k]
+                                  for k in ("speed", "stamina", "power", "guts", "wit", "skill_point", "hp")
+                                  if after.get(k) != before.get(k)},
+            }})
 
     def _debug_owned_skills(self, state):
         chara = (state.get("data") or {}).get("chara_info") or {}
@@ -1843,10 +1909,12 @@ class CareerRunner:
         event = data.pop("_event", None)
         current_turn = data.pop("_current_turn", 0)
         before_chara = data.pop("_before_chara", None)
+        before = data.pop("_before", None)   # pre-event state data: payout log + scenario event rules
         if event:
             # Pass the pre-event chara so the chooser can be need-aware (pick energy/mood
             # recovery options exactly when the trainee is low on them).
             # The chooser returns a 0-based POSITION; the wire wants that option's own number.
+            strategy._event_data = before or {}   # scenario state at the event (Grandmasters: venus_data_set)
             pos = strategy.choose_from_event(event, current_turn, chara=before_chara)
             wire = self._wire_choice(event, pos)
             # force=True: this branch is only reached for events that OFFER choices, so the pick is
@@ -1869,13 +1937,53 @@ class CareerRunner:
                 select_index = int(wire or 0)
                 after_chara = ((result or {}).get("data") or {}).get("chara_info") or {}
                 manager.record_choice_outcome(event.get("story_id"), select_index, before_chara, after_chara)
+            self._log_event_payout(before, data["event_id"], wire, current_turn, result)
             return result
         if "event_id" not in data:
             self._log("recover", current_turn, "event requested without event_id, forcing state refresh")
             return self._fresh_career_state(client, strategy)
         data["choice_number"] = self._reward_choice(client, data.get("event_id"), data.get("chara_id", 0),
                                                      data.get("choice_number"), data.get("current_turn"))
-        return client.check_event(**data)
+        result = client.check_event(**data)
+        self._log_event_payout(before, data.get("event_id"), data.get("choice_number"), data.get("current_turn"), result)
+        return result
+
+    def _log_event_payout(self, before, event_id, choice, turn, result):
+        """One compact row per resolved event -> report turn["events"] (appended, never merged), so the
+        UmaPS simulator can calibrate what each event / choice paid. Never raises: logging must not
+        break a career."""
+        try:
+            b = (before or {}).get("chara_info") or {}
+            rd = (result or {}).get("data") or {}
+            a = rd.get("chara_info") or {}
+            if not (b and a and getattr(self, "report", None)):
+                return
+            ev = next((e for e in before.get("unchecked_event_array") or []
+                       if (e or {}).get("event_id") == event_id), None) or {}
+            eci = ev.get("event_contents_info") or {}
+            tips = lambda c: {(t.get("group_id"), t.get("rarity")): int(t.get("level") or 0)
+                              for t in c.get("skill_tips_array") or []}
+            bond = lambda c: {e.get("target_id"): int(e.get("evaluation") or 0)
+                              for e in c.get("evaluation_info_array") or []}
+            skills = lambda c: {s.get("skill_id") for s in c.get("skill_array") or []}
+            tb, ta, bb, ba = tips(b), tips(a), bond(b), bond(a)
+            eb, ea = set(b.get("chara_effect_id_array") or []), set(a.get("chara_effect_id_array") or [])
+            delta = {k: int(a.get(k) or 0) - int(b.get(k) or 0) for k in _PAYOUT_KEYS}
+            row = {
+                "turn": int(turn if turn is not None else b.get("turn") or 0),
+                "event_id": event_id, "story_id": ev.get("story_id"), "chara_id": ev.get("chara_id"),
+                "support_card_id": eci.get("support_card_id"),
+                "choice": choice, "n_choices": len(eci.get("choice_array") or []),
+                "select_index": rd.get("select_index"),
+                "delta": {k: v for k, v in delta.items() if v},
+                "hints": [[g, r, lv - tb.get((g, r), 0)] for (g, r), lv in ta.items() if lv > tb.get((g, r), 0)],
+                "skills_added": sorted(skills(a) - skills(b)),
+                "effects_added": sorted(ea - eb), "effects_removed": sorted(eb - ea),
+                "bond": {t: v - bb.get(t, 0) for t, v in ba.items() if v != bb.get(t, 0)},
+            }
+            self._debug("check_event", None, {k: v for k, v in row.items() if v not in ([], {}, None)})
+        except Exception:
+            pass
 
     @staticmethod
     def _option_numbers(choices):
@@ -1959,12 +2067,13 @@ class CareerRunner:
             choice = strategy._choice(event)
             chara_turn = (data.get("chara_info") or {}).get("turn")
             turn = chara_turn if chara_turn is not None else self.status["turn"]
-            payload = {"event_id": event.get("event_id"), "chara_id": event.get("chara_id", 0), "choice_number": choice, "current_turn": turn}
+            payload = {"event_id": event.get("event_id"), "chara_id": event.get("chara_id", 0), "choice_number": choice,
+                       "current_turn": turn, "_before": data}
             if choice is None:
                 # Multi-choice event: pass the pre-event chara stats so the picked choice's
                 # observed outcome (stat delta) can be recorded for the EVENT CHOICES panel.
                 payload = {"event_id": event.get("event_id"), "_event": event, "_current_turn": turn,
-                           "_before_chara": dict(data.get("chara_info") or {})}
+                           "_before_chara": dict(data.get("chara_info") or {}), "_before": data}
             try:
                 current = self._event(client, strategy, payload)
             except Exception as exc:
@@ -2663,16 +2772,7 @@ class CareerRunner:
         except Exception as exc:          # a failed buy must never cost the race itself
             self._log("skills_before_goal_failed", turn, str(exc)[:120])
             return state
-        for event in self.skill_buyer.attempt_events:
-            self._debug("skills_attempt", state, {
-                "selected": event.get("selected") or [],
-                "attempt": event.get("attempt") or [],
-                "selected_total_cost": self._sum_cost(event.get("selected") or []),
-                "attempt_total_cost": self._sum_cost(event.get("attempt") or []),
-                "payload": event.get("payload") or [],
-                "result": self._api_result(event.get("result") or {}),
-                "before_goal": goal.get("race") or "",
-            })
+        self._log_skill_events(state, "pre_race", before_goal=goal.get("race") or "")
         if bought:
             with self.lock:
                 self.status["skills_bought"] += bought
@@ -2680,7 +2780,34 @@ class CareerRunner:
                                  f"{bought} before {goal.get('race')} ({goal.get('require')})")
         return state
 
-    def _buy_skills(self, client, state, preset, force, retry=True):
+    def _log_skill_events(self, state, phase, **extra):
+        """skills_attempt row per gain_skills call (-> its turn's skill_buy_attempts) + one
+        report['skill_purchases'] row per skill that LANDED. phase: turn_start (start of turn T,
+        before T's decision) | pre_race | finish. sp_before/sp_after are per gain_skills call;
+        cost_sp is the bot's per-skill estimate incl. bundled lower tiers."""
+        report = getattr(self, "report", None)
+        for event in self.skill_buyer.attempt_events:
+            result = event.get("result") or {}
+            sp = {"phase": phase, "sp_before": event.get("sp_before"), "sp_after": event.get("sp_after")}
+            self._debug("skills_attempt", state, {
+                "selected": event.get("selected") or [],
+                "attempt": event.get("attempt") or [],
+                "selected_total_cost": self._sum_cost(event.get("selected") or []),
+                "attempt_total_cost": self._sum_cost(event.get("attempt") or []),
+                "payload": event.get("payload") or [],
+                "result": self._api_result(result),
+                **sp, **extra,
+            })
+            if not report or result.get("result") != "ok":   # 'bisected' parents: their halves log
+                continue
+            for item in event.get("attempt") or []:
+                report.setdefault("skill_purchases", []).append({
+                    "turn": int(event.get("turn") or 0), "skill_id": int(item.get("skill_id") or 0),
+                    "bundled_skill_ids": list(item.get("bundled_skill_ids") or []),
+                    "cost_sp": int(item.get("cost") or 0), "hint_level": int(item.get("hint_level") or 0),
+                    **sp})
+
+    def _buy_skills(self, client, state, preset, force, retry=True, phase=None):
         # A career-end (force) buy that hits a 201/205/208 SID DESYNC must reload AND RETRY, not just
         # reload: at the Unity finish the buy runs on the post-race state whose SID is stale, so every
         # gain_skills 205s -- and the old code reloaded but never retried, so the career ended with all
@@ -2695,15 +2822,7 @@ class CareerRunner:
             self.skill_buyer.recover_after_error = False
             state, got = self.skill_buyer.buy(client, state, preset, force)
             bought += got
-            for event in self.skill_buyer.attempt_events:
-                self._debug("skills_attempt", state, {
-                    "selected": event.get("selected") or [],
-                    "attempt": event.get("attempt") or [],
-                    "selected_total_cost": self._sum_cost(event.get("selected") or []),
-                    "attempt_total_cost": self._sum_cost(event.get("attempt") or []),
-                    "payload": event.get("payload") or [],
-                    "result": self._api_result(event.get("result") or {}),
-                })
+            self._log_skill_events(state, phase or ("finish" if force else "turn_start"))
             if not self.skill_buyer.recover_after_error:
                 break
             try:

@@ -17,11 +17,15 @@ What the scenario adds to an ordinary career:
 - Its own races on turns 24 / 48 / 72 (Growth Race, WBC, SWBC) and the closing Grandmasters, run
   through ``venus_race_entry -> venus_race_start -> venus_race_end -> venus_race_out`` instead of
   the ordinary ``race_*`` calls. They take no program id.
-"""
-import os
-from pathlib import Path
 
+Mechanics read from UmamusumePS (github.com/qenving/UmamusumePS, server/app/scenarios/venus, a private
+server fitted to JP captures; AGPL, so read only, nothing copied): no fragment is offered while a
+Wisdom waits or on the turn one is used; the ancestor card trains rainbow only under Pure Passion, which
+the 5th ancestor outing starts; each held fragment adds +1 (fused +2/+3) to its stat's trainings and a
+facility point to that stat's facility.
+"""
 from career_bot.core.base import Decision
+from career_bot.core.events import EventManager
 from career_bot.core import goal_solver, value_model
 from career_bot.core.training_brain import (BaseTrainingStrategy, GROUP_OUTING_COMMAND_ID,
                                             PRE_EVENT_BANK_TURNS, RACE_VALUE_CAMP_TURNS,
@@ -30,6 +34,8 @@ from career_bot.core.training_brain import (BaseTrainingStrategy, GROUP_OUTING_C
 # The goddesses' own support card (master.mdb support_card_group: outings with 9040/9041/9042, one
 # each). The card's own story uses its signature chara 9040, once Darley's outing is done.
 ANCESTOR_CARD = 30137
+LEGACY_STORY = "400005430"          # T77 "Those Who Ran Before" (event 205023)
+CARD_TRAINING_STORY = "830137003"   # 30137's after-training event: pick a goddess, get her fragment
 
 # Ordinary home-screen states (the runner's own base set, plus 6 = minigame, which it recovers).
 HOME_PLAYING_STATES = {1, 2, 3, 4, 5, 6}
@@ -48,12 +54,10 @@ YEAR_LEVEL_TARGETS = {1: {DARLEY: 1, GODOLPHIN: 1, BYERLEY: 1},
                       3: {DARLEY: 3, GODOLPHIN: 3, BYERLEY: 3}}
 
 
-def darley_test():
-    """On only while uma_runtime/gm_darley_test exists: a 10-career test of holding Darley's Wisdom
-    5 turns for the closing race and spending it before a goal race on that turn. Delete the file and
-    the old behaviour is back on the next decision, no restart."""
-    root = os.environ.get("UMA_RUNTIME_DIR") or Path(__file__).resolve().parents[2] / "uma_runtime"
-    return (Path(root) / "gm_darley_test").exists()
+def spirit_type(spirit_id):
+    """A fragment's stat type: 1-5 Speed..Wit, 6 skill points (ids 1-6 / 9-14 / 17-22), else 0."""
+    sid = int(spirit_id or 0)
+    return (sid - 1) % 8 + 1 if 0 < sid < 9000 and (sid - 1) % 8 < 6 else 0
 
 
 def spirit_goddess(spirit_id):
@@ -182,6 +186,10 @@ class GrandmastersStrategy(BaseTrainingStrategy):
     # point scores 0.01 in _score_command_base, so 1.0 here is worth about 100 stat points.
     FRAGMENT_WEIGHT = 0.3
     FRAGMENT_BOOST_WEIGHT = 0.3
+    # A held fragment adds +1 to every training of its stat until the Wisdom is used, and a level point
+    # to that stat's facility. A small tie-break (about 5 stat points a fragment) for the stats this
+    # deck trains: Speed, Power, Wit.
+    FRAGMENT_TYPE_WEIGHT = {1: 0.05, 3: 0.05, 5: 0.05}
     # Steering (guide: "match fragment 1 and fragment 5"): a fragment of the set's goddess landing in
     # slot 1 or 5 earns KEY_SLOT_WEIGHT; in another slot it only helps the count that breaks a
     # 1-vs-5 disagreement. The wrong colour in slot 1 or 5 costs a little. Nothing is paid once a
@@ -189,12 +197,6 @@ class GrandmastersStrategy(BaseTrainingStrategy):
     KEY_SLOT_WEIGHT = 1.5
     KEY_SLOT_MISS = 0.5
     COUNT_WEIGHT = 0.4
-    # A Darley Wisdom made this close to a closing race waits for it (+35 race bonus, +50 energy).
-    # The user's 2026-12-06 change is a 10-career test (see darley_test): hold 5 turns, not 3. Of 37
-    # careers only 11-22% had a Darley waiting the turn before a closing race, and one finished 4-5
-    # turns out was spent early.
-    RED_HOLD_TURNS = 3
-    RED_HOLD_TURNS_TEST = 5
     # Standing bonus for Wit training (the guide's deck is 2 Speed + 2 Wit), about 100 stat points
     # on the scale above, tuned so 2-3 rainbow Wit stacks win. 50 careers: top 10 averaged 1244 Wit
     # vs 1013 for the bottom 10, and replays lose 87-500 score when it is changed.
@@ -208,6 +210,10 @@ class GrandmastersStrategy(BaseTrainingStrategy):
     # a long goal at the end of Classic (Oguri Cap (Alt): 2500 m on turn 48) still gets its Stamina.
     STAMINA_LATE_TURN = 36
     SPRINT_EMPHASIS = {"speed": 0.3333, "power": 0.2667, "wit": 0.2, "guts": 0.1333, "stamina": 0.0667}
+    # career_sim p148 (2026-12-12, an A/B experiment, off by default): until a Tokyo Yushun / Japanese Oaks
+    # goal race, each Stamina point a training adds below preset "grandmasters_pre_derby_stamina" scores
+    # "grandmasters_pre_derby_weight" extra (a stat point is 0.01: 0.02 = the sim's pre_sta_w 2). 0 = off.
+    PRE_DERBY_RACES = ("Tokyo Yushun (Japanese Derby)", "Japanese Oaks")
     # The finale is turn 78, so 77 is the last training: banked energy has no later use there.
     LAST_TRAINING_TURN = 77
     # A Godolphin/Byerley Wisdom held on a rest turn goes on a safe Wit training instead.
@@ -221,23 +227,33 @@ class GrandmastersStrategy(BaseTrainingStrategy):
     # From turn 33 since 2026-12-03 (the user's call): a held-out replay of 27 Ines Fujin careers
     # gained +769 ±70 from 33 against +371 ±73 from 49 (Bakushin: +34 / +39, no change). The replay
     # can't see bonds, so before VM_BOND_FREE_TURN a swap never trains fewer unbonded partners.
-    VM_FROM_TURN = 33
+    # 2026-12-10, the same held-out replay on 403 careers (29 trainee+deck keys with 8+ careers):
+    # 33/100/6 gained +133 ±12; 13/75/20 gains +295 ±20 (~3 swaps a career), better in 23 of 29
+    # keys and clearly worse (beyond 2 SE) in 1. The cap of 6 was binding; 20 never is.
+    VM_FROM_TURN = 13
     VM_BOND_FREE_TURN = value_model.BOND_FREE_TURN
-    VM_MARGIN = 100.0
-    VM_MAX_SWAPS = 6
-    # Ancestor outings: all done before turn 72. Taken on a mood drop, or once the turns left before
+    VM_MARGIN = 75.0
+    VM_MAX_SWAPS = 20
+    # Ancestor outings: all done by OUTING_TARGET. Taken on a mood drop, or once the turns left before
     # Races a trainee MUST run (user, 2026-12-07), as {chara_id: ((turn, program_id), ...)}. Oguri Cap:
     # 2 G1s between turn 49 and the summer camp (61): Osaka Hai (turn 54, turf 2000 m) and Victoria Mile
     # (turn 57, turf 1600 m), both A for her. Not Takarazuka/Yasuda: Hakodate Kinen is her goal on 60,
     # and the optional-race guard would drop anything within 2 turns of it.
     MUST_RACES = {1006: ((54, 3), (57, 5))}
 
-    # 72 (camp and scenario races excluded) are down to the outings left plus this slack.
+    # OUTING_TARGET (camp and scenario races excluded) are down to the outings left plus this slack;
+    # none after OUTING_DEADLINE.
     OUTING_DEADLINE = 72
     OUTING_SLACK = 4
+    # The 5th ancestor outing starts Pure Passion, and the ancestor card only trains rainbow under it
+    # (UmamusumePS venus/formula.py). So the outings are done by the end of Classic spring: planned
+    # against this turn, and any still left from it on is taken on the first free turn.
+    # 90 careers (2026-12-10): 53 of 76 finished them after turn 60.
+    OUTING_TARGET = 36          # preset "grandmasters_outing_target" overrides it (career_sim p148: 48)
     CARD_OUTING_STEPS = 2       # ponytail: Throne's count; a step the card lacks stalls and is blocked
 
     def next_decision(self, state, preset):
+        self._gm_preset = preset or {}
         decision = self._next_decision(state, preset)
         try:
             self._vm_settle(decision)
@@ -294,16 +310,14 @@ class GrandmastersStrategy(BaseTrainingStrategy):
         # goddess's effect is about training (energy and training level, hints, friendship in every
         # facility). The runner re-decides afterwards, so the training is picked on the new board.
         ctype = int((decision.payload or {}).get("command_type") or 0) if action == "command" else 0
-        if (action == "race" and turn in self.VENUS_RACE_TURNS and held_wisdom(vds) == DARLEY
-                and darley_test()):
-            # A closing-race turn can open with an ordinary goal race (turn 72: Arima Kinen). Spend
-            # Darley first, or her Wisdom waits until the turn after the race it was held for
-            # (37 careers: held at turn 71, used at 73). Blue/yellow are training effects: not here.
-            ctype = 1
+        race_turn = action == "race" and not getattr(self, "_wisdom_race_refused", False)
+        if race_turn:
+            ctype = 1       # a held Wisdom blocks fragment offers, so it goes before the race too
         if (ctype and not getattr(self, "_venus_wisdom_off", False)
                 and turn not in self._wisdom_tried() and venus_wisdom_ready(vds, turn)):
             use, why = self._wisdom_timing(vds, turn, ctype)
             if use:
+                self._wisdom_race_turn = turn if race_turn else None
                 return Decision("venus_spirit_use", {"current_turn": turn}, why)
         if ctype == 7:
             return self._instead_of_rest(data, chara, vds, turn, decision, preset)
@@ -351,6 +365,10 @@ class GrandmastersStrategy(BaseTrainingStrategy):
             self._wit_after_wisdom = turn
             return Decision("venus_spirit_use", {"current_turn": turn},
                             f"use {GODDESS_NAMES[held_wisdom(vds)]} Wisdom and train Wit instead of a rest")
+        if (held_wisdom(vds) and not getattr(self, "_venus_wisdom_off", False)
+                and turn not in self._wisdom_tried() and venus_wisdom_ready(vds, turn)):
+            return Decision("venus_spirit_use", {"current_turn": turn},
+                            f"use {GODDESS_NAMES[held_wisdom(vds)]} Wisdom now (a held Wisdom blocks fragment offers)")
         if (turn < self.OUTING_DEADLINE and turn not in SUMMER_CAMP_TURNS
                 and turn not in PRE_EVENT_BANK_TURNS and vital >= self.OUTING_FOR_REST_MIN_VITAL
                 and not getattr(self, "_scheduled_outing_blocked", False)):
@@ -378,24 +396,39 @@ class GrandmastersStrategy(BaseTrainingStrategy):
         }, reason)
 
     def _wisdom_timing(self, vds, turn, command_type):
-        """(use now?, why). Godolphin and Byerley pay on a training turn, so they go on the next one.
-        Darley is kept for a closing race within RED_HOLD_TURNS (used on the race turn itself, before
-        its training) and otherwise spent on a training turn or in place of a rest (+50 energy,
-        mood up). Any other command (recreation, infirmary) keeps the Wisdom for later."""
+        """(use now?, why). A ready Wisdom goes on the first turn it can, whatever the turn: while one
+        waits the game offers no fragments. 90 careers (2026-12-10): 1,266 of 1,315 turns that began
+        with a Wisdom waiting had no fragment on offer, and careers that held 0-2 extra turns averaged
+        about 400 more stat score than the rest. (Until then Darley was held up to 3-5 turns for a
+        closing race's x1.35, and the others waited for a training turn.) The one exception: on a rest
+        turn Godolphin/Byerley go to _instead_of_rest, which spends them with a Wit training."""
         goddess = held_wisdom(vds)
-        race_turn = next((t for t in self.VENUS_RACE_TURNS if t >= turn), 0)
-        if goddess == DARLEY:
-            hold = self.RED_HOLD_TURNS_TEST if darley_test() else self.RED_HOLD_TURNS
-            if race_turn and 0 < race_turn - turn <= hold:
-                return False, f"hold Darley's Wisdom for the turn-{race_turn} race"
-            if command_type in (1, 7):
-                return True, ("Darley's Wisdom on the race turn" if turn == race_turn
-                              else "Darley's Wisdom instead of a rest" if command_type == 7
-                              else "use Darley's Wisdom")
-            return False, "Darley's Wisdom waits for a training or rest turn"
-        if command_type == 1:
-            return True, f"use {GODDESS_NAMES.get(goddess, 'the ready')} Wisdom"
-        return False, "Wisdom waits for a training turn"
+        name = GODDESS_NAMES.get(goddess, "the ready")
+        if command_type == 7 and goddess in (GODOLPHIN, BYERLEY):
+            return False, f"{name} Wisdom goes with a Wit training instead of the rest"
+        return True, f"use {name} Wisdom now (a held Wisdom blocks fragment offers)"
+
+    def choose_from_event(self, event, current_turn, chara=None):
+        """Two events whose payout depends on goddess state (UmaPS venus/producers.py, matched to
+        real logs). Option number n names goddess GODDESSES[(n-1)//2] for the legacy, GODDESSES[n-1]
+        for the card event."""
+        sid = str(event.get("story_id") or "")
+        choices = (event.get("event_contents_info") or {}).get("choice_array") or []
+        vds = (getattr(self, "_event_data", None) or {}).get("venus_data_set") or {}
+        nums = [EventManager.option_number(c, i) for i, c in enumerate(choices)]
+        if sid == LEGACY_STORY:
+            # Odd n = that goddess is Lv4+: +10 all stats, +40 SP, gold hint (Lv5 adds a normal
+            # hint). Even n pays one normal hint only. Highest level first.
+            levels = venus_levels(vds)
+            odd = [(levels.get(GODDESSES[(n - 1) // 2], 0), -i) for i, n in enumerate(nums)
+                   if n % 2 and 1 <= n <= 5]
+            if odd:
+                return -max(odd)[1]
+        elif sid == CARD_TRAINING_STORY and sorted(nums) == [1, 2, 3] and vds and not held_wisdom(vds):
+            # Each option adds one fragment of its goddess's colour; the stat lines differ by <= 4.
+            target = getattr(self, "_gm_set_target", None) or target_goddess(vds, current_turn)
+            return nums.index(GODDESSES.index(target) + 1)
+        return super().choose_from_event(event, current_turn, chara=chara)
 
     def _venus_race_pending(self, chara, vds):
         """The game is parked on a scenario race: one was entered, or the screen state is one no
@@ -407,7 +440,35 @@ class GrandmastersStrategy(BaseTrainingStrategy):
         turn = int(getattr(self, "_last_turn", 0) or 0)
         return ps not in HOME_PLAYING_STATES and turn not in self._race_tried()
 
+    # Godolphin's Wisdom (effect on chara 9041, this turn only): every normal deck card on the trained
+    # facility pays its stat group, +20 SP and a hint (UmaPS producers.godolphin_event; real logs:
+    # 12.7 stats and 25 SP per card). The preview doesn't show it, so it is added to the gains the
+    # base scorer already values. Preset grandmasters_godolphin_cards=False turns it off.
+    GODOLPHIN_CARD_PAY = ((None, 12), (30, 25))     # (target_type, value); None = the facility's stat
+    FACILITY_STAT = {101: 1, 105: 2, 102: 3, 103: 4, 106: 5}
+
+    def _godolphin_cards(self, command, data, chara, preset):
+        if (preset or {}).get("grandmasters_godolphin_cards") is False:
+            return 0
+        vds = (data or {}).get("venus_data_set") or {}
+        turn = int((chara or {}).get("turn") or 0)
+        if not any(int(e.get("chara_id") or 0) == GODOLPHIN
+                   and int(e.get("begin_turn") or 0) <= turn <= int(e.get("end_turn") or 0)
+                   for e in vds.get("venus_spirit_active_effect_info_array") or []):
+            return 0
+        deck = {int(c.get("position") or 0): int(c.get("support_card_id") or 0)
+                for c in (chara or {}).get("support_card_array") or []}
+        return sum(1 for p in (command or {}).get("training_partner_array") or []
+                   if 1 <= int(p) <= 6 and deck.get(int(p)) not in (None, 0, ANCESTOR_CARD))
+
     def _score_command(self, command, data, chara, preset):
+        if int((command or {}).get("command_type") or 0) == 1:
+            cards = self._godolphin_cards(command, data, chara, preset)
+            stat = self.FACILITY_STAT.get(int(command.get("command_id") or 0))
+            if cards and stat:
+                extra = [{"target_type": t or stat, "value": v * cards} for t, v in self.GODOLPHIN_CARD_PAY]
+                command = {**command, "params_inc_dec_info_array":
+                           list(command.get("params_inc_dec_info_array") or []) + extra}
         base = super()._score_command(command, data, chara, preset)
         if int((command or {}).get("command_type") or 0) != 1:
             return base
@@ -421,6 +482,8 @@ class GrandmastersStrategy(BaseTrainingStrategy):
                 base += self.FRAGMENT_WEIGHT + (self.FRAGMENT_BOOST_WEIGHT if boosted else 0.0)
                 base += self.steering_score(vds, int((chara or {}).get("turn") or 0),
                                             int(row["spirit_id"]), boosted)
+                base += (self.FRAGMENT_TYPE_WEIGHT.get(spirit_type(row["spirit_id"]), 0.0)
+                         * (2 if boosted else 1))
                 break
         return base
 
@@ -493,7 +556,8 @@ class GrandmastersStrategy(BaseTrainingStrategy):
         return left
 
     def _scheduled_recreation(self, enabled, turn, chara, preset):
-        """Ancestor outing (390, select_id = goddess) on a mood drop, or when the deadline closes in."""
+        """Ancestor outing (390, select_id = goddess) on a mood drop, when OUTING_TARGET closes in, or on
+        any free turn after it."""
         if (getattr(self, "_scheduled_outing_blocked", False) or not turn
                 or turn >= self.OUTING_DEADLINE or turn in RACE_VALUE_CAMP_TURNS):
             return None
@@ -513,12 +577,35 @@ class GrandmastersStrategy(BaseTrainingStrategy):
         goal_turns = {int(g.get("turn") or 0) for g in (planner._goals(chara) if planner else [])
                       if g.get("kind") == "race"}
         busy = RACE_VALUE_CAMP_TURNS | set(self.VENUS_RACE_TURNS) | goal_turns
-        usable = sum(1 for t in range(turn, self.OUTING_DEADLINE) if t not in busy)
-        if not (dropped or low or usable <= len(left) + self.OUTING_SLACK):
+        target = int((preset or {}).get("grandmasters_outing_target") or self.OUTING_TARGET)
+        late = turn >= target
+        usable = sum(1 for t in range(turn, target) if t not in busy)
+        if not (dropped or low or late or usable <= len(left) + self.OUTING_SLACK):
             return None
         self._pending_outing_is_card = (left[0] == DARLEY
                                         and self._char_outing_state(chara, DARLEY)[1] >= 1)
         return self._outing_command(outing, left[0])
+
+    def _stamina_push(self, command, chara):
+        push = super()._stamina_push(command, chara)
+        preset = getattr(self, "_gm_preset", None) or {}
+        short = int(preset.get("grandmasters_pre_derby_stamina") or 0) - int((chara or {}).get("stamina") or 0)
+        if short <= 0 or int((command or {}).get("command_type") or 0) != 1 or not self._derby_ahead(chara):
+            return push
+        gain = sum(float(i.get("value") or 0) for i in (command or {}).get("params_inc_dec_info_array") or []
+                   if i.get("target_type") == 2)
+        return push + float(preset.get("grandmasters_pre_derby_weight") or 0.02) * max(0.0, min(gain, short))
+
+    def _derby_ahead(self, chara):
+        """A Tokyo Yushun / Japanese Oaks goal race still ahead (this turn included)."""
+        planner, turn = getattr(self, "race_planner", None), int((chara or {}).get("turn") or 0)
+        if planner is None:
+            return False
+        for g in planner._goals(chara) or []:
+            name = str((planner.program.get(int(g.get("program_id") or 0)) or {}).get("name") or "")
+            if g.get("kind") == "race" and int(g.get("turn") or 0) >= turn and name in self.PRE_DERBY_RACES:
+                return True
+        return False
 
     # ---------------- learned value model ----------------
     def _pick_scored_training(self, training, data, chara, preset, turn):
@@ -685,11 +772,15 @@ class GrandmastersStrategy(BaseTrainingStrategy):
         """Accepted or refused, a scenario call is tried once per turn, so a refusal can't loop.
 
         A Wisdom use that fails is not tried again this career: when it is ready is a guess, and a
-        wrong guess would otherwise send a refused request on every training turn."""
+        wrong guess would otherwise send a refused request on every training turn. One refused before
+        a race (never seen live before 2026-12-10) only stops the race-turn uses."""
         turn = int((getattr(decision, "payload", None) or {}).get("current_turn") or 0)
         if decision.action == "venus_spirit_use" and not accepted:
-            self._venus_wisdom_off = True
-            self._wit_after_wisdom = None
+            if turn and turn == getattr(self, "_wisdom_race_turn", None):
+                self._wisdom_race_refused = True
+            else:
+                self._venus_wisdom_off = True
+                self._wit_after_wisdom = None
         if not turn:
             return
         if decision.action == "venus_spirit_use":
