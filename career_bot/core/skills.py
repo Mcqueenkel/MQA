@@ -702,12 +702,27 @@ class SkillBuyer:
             
         return current_state, total_bought
 
+    def _apt_mult(self, skill_id):
+        apt = getattr(self, "_apt", None) or {}
+        tags = self.skill_tags.get(int(skill_id)) or []
+        tag = next((t for t in tags if t in STYLE_TAGS_ALL), None) or next((t for t in tags if t in DISTANCE_TAGS_ALL), None)
+        g = apt.get(tag, 0)
+        return 1.0 if not g else 1.1 if g >= 7 else 0.9 if g >= 5 else 0.8 if g >= 2 else 0.7
+
+    def _rank_grade(self, skill_id, grade):
+        return round(grade * self._apt_mult(skill_id))
+
+    def _white_hint(self, skill_id):
+        gid = self.skill_to_group_id.get(int(skill_id), int(skill_id) // 10)
+        return (getattr(self, "_tip_levels", None) or {}).get((gid, 1), 0)
+
     def _batch_cost(self, candidate, in_batch):
         """(cost, bundle kept): a gold's price includes its unowned whites; a white already in this
         batch (Top Runner after a listed Leader's Pride) is dropped from the bundle and the price."""
         bundled = candidate.get("bundled_skill_ids") or []
         cost = int(candidate.get("cost") or self._estimate_cost(candidate))
-        cost -= sum(self._estimate_cost({"skill_id": b, "hint_level": 0}) for b in bundled if b in in_batch)
+        cost -= sum(self._estimate_cost({"skill_id": b, "hint_level": self._white_hint(b)})
+                    for b in bundled if b in in_batch)
         return cost, [b for b in bundled if b not in in_batch]
 
     def _take(self, candidates, selected, in_batch, spent, points):
@@ -736,8 +751,8 @@ class SkillBuyer:
                 continue
             gid = c.get("group_id") or self.skill_to_group_id.get(sid) or sid
             cost, _ = self._batch_cost(c, in_batch)
-            grade = int(c.get("grade_value") or self.skill_grade_values.get(sid, 0))
-            value = grade - max(0, self._max_owned_grade_in_group(gid, have))
+            grade = self._rank_grade(sid, int(c.get("grade_value") or self.skill_grade_values.get(sid, 0)))
+            value = grade - max(0, self._rank_grade(sid, self._max_owned_grade_in_group(gid, have)))
             if value > 0 and 0 < cost <= budget:
                 groups.setdefault(gid, []).append((cost, value, c))
         # ponytail: O(groups x budget) DP, ~40 groups x 3,000 SP; fine for one call per career.
@@ -901,6 +916,15 @@ class SkillBuyer:
         style_tag, dist_tags = self._uma_fit_profile(chara, preset)
         banned = self._banned_golds(chara)
         result = []
+        # A gold and its white carry separate hint levels (UmaPS _skill_purchase_cost keys the hint by
+        # (group_id, rarity); real buys match): the bundled white is priced at its own hint.
+        # Rank score counts a skill as round(grade x m), m from the uma's aptitude for the skill's
+        # style tag (else distance tag): fitted exactly on 30 of 37 real careers.
+        self._apt = {tag: int(chara.get(key) or 0) for key, tag in
+                     {**{f"proper_running_style_{k}": 100 + i for i, k in
+                         enumerate(("nige", "senko", "sashi", "oikomi"), 1)}, **DISTANCE_TAG_KEYS}.items()}
+        self._tip_levels = {(int(t.get("group_id") or 0), int(t.get("rarity") or 0)): int(t.get("level") or 0)
+                            for t in chara.get("skill_tips_array") or []}
         for tip in chara.get("skill_tips_array") or []:
             resolved = self.resolve_skill_tip(tip, owned, owned_groups, priority, blacklist, preset,
                                               style_tag=style_tag, dist_tags=dist_tags)
@@ -921,7 +945,7 @@ class SkillBuyer:
                 "cost": resolved["cost"],
                 "grade_value": grade_value,
                 "fits": self._skill_fits(sid, style_tag, dist_tags),
-                "value_per_sp": grade_value / max(cost, 1),
+                "value_per_sp": self._rank_grade(sid, grade_value) / max(cost, 1),
                 "bundled_skill_ids": resolved.get("bundled_skill_ids") or [],
                 "resolution_reason": resolved["resolution_reason"],
                 "failed_scope": resolved["failed_scope"],
@@ -1064,7 +1088,7 @@ class SkillBuyer:
             for bundled_id in bundled_skill_ids:
                 cost += self._estimate_cost({
                     "skill_id": bundled_id,
-                    "hint_level": 0,
+                    "hint_level": self._white_hint(bundled_id),
                     "name": self.skill_names.get(bundled_id, ""),
                 })
 
@@ -1147,6 +1171,7 @@ class SkillBuyer:
         self.last_attempt = [dict(item) for item in valid_candidates]
         event = {
             "turn": turn,
+            "sp_before": points,          # SP when this gain_skills call was sent
             "selected": [dict(item) for item in candidates],
             "attempt": [dict(item) for item in valid_candidates],
             "payload": payload,
@@ -1164,6 +1189,8 @@ class SkillBuyer:
             self.bought_this_career.update(int(p.get("skill_id") or 0) for p in payload)
             self.last_result = {"result": "ok", "turn": turn, "count": len(valid_candidates), "payload": payload}
             event["result"] = self.last_result
+            # gain_skills answers with the full chara_info -> the authoritative SP left
+            event["sp_after"] = (((result or {}).get("data") or {}).get("chara_info") or {}).get("skill_point")
             self._failed_for_turn(turn).clear()
             return self._merge_state(state, result), len(valid_candidates)
         except Exception as exc:
