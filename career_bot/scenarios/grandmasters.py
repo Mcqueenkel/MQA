@@ -210,6 +210,9 @@ class GrandmastersStrategy(BaseTrainingStrategy):
     # a long goal at the end of Classic (Oguri Cap (Alt): 2500 m on turn 48) still gets its Stamina.
     STAMINA_LATE_TURN = 36
     SPRINT_EMPHASIS = {"speed": 0.3333, "power": 0.2667, "wit": 0.2, "guts": 0.1333, "stamina": 0.0667}
+    # A scheduled (optional) race this long is skipped below this Stamina (_optional_race_veto):
+    # Tenno Sho (Spring) was met 6 of 6 times at 353+ and 0 of 4 below 320 (2026-12-13..15).
+    STAMINA_PUSH_NEED = ((2999, 0), (3000, 350), (99999, 400))      # (up to metres, Stamina)
     # career_sim p148 (2026-12-12, an A/B experiment, off by default): until a Tokyo Yushun / Japanese Oaks
     # goal race, each Stamina point a training adds below preset "grandmasters_pre_derby_stamina" scores
     # "grandmasters_pre_derby_weight" extra (a stat point is 0.01: 0.02 = the sim's pre_sta_w 2). 0 = off.
@@ -230,10 +233,13 @@ class GrandmastersStrategy(BaseTrainingStrategy):
     # 2026-12-10, the same held-out replay on 403 careers (29 trainee+deck keys with 8+ careers):
     # 33/100/6 gained +133 ±12; 13/75/20 gains +295 ±20 (~3 swaps a career), better in 23 of 29
     # keys and clearly worse (beyond 2 SE) in 1. The cap of 6 was binding; 20 never is.
-    VM_FROM_TURN = 13
+    # Back to 33/100/6 on 2026-12-14: live, 13/75/20 swapped 14-21 times a career (not ~3), mostly
+    # Speed away. Most of that was the value_model.G bug at 1151-1199, fixed 2026-12-15; the wider
+    # setting has not been replayed or run live since.
+    VM_FROM_TURN = 33
     VM_BOND_FREE_TURN = value_model.BOND_FREE_TURN
-    VM_MARGIN = 75.0
-    VM_MAX_SWAPS = 20
+    VM_MARGIN = 100.0
+    VM_MAX_SWAPS = 6
     # Ancestor outings: all done by OUTING_TARGET. Taken on a mood drop, or once the turns left before
     # Races a trainee MUST run (user, 2026-12-07), as {chara_id: ((turn, program_id), ...)}. Oguri Cap:
     # 2 G1s between turn 49 and the summer camp (61): Osaka Hai (turn 54, turf 2000 m) and Victoria Mile

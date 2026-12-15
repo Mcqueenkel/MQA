@@ -483,6 +483,7 @@ def rig(codes, creds=True):
 
     # Session.post on the class: login() swaps in a fresh session, which must stay scripted too.
     with patch.object(C, "unpack", fake_unpack), patch.object(C, "get_ticket", fake_ticket), \
+            patch.object(C, "saved_steam_token", lambda *a: ""), \
             patch.object(C, "server_sleep", lambda *a, **k: None), patch.object(C.requests.Session, "post", fake_post):
         with off_windows():
             cfg = dict(IDENTITY, steam_id="7656", steam_session_ticket="cd" * 8,

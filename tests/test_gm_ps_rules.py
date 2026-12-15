@@ -59,3 +59,7 @@ def test_stat_value_follows_the_game_table():
     # rating_formula._SCORE_TABLE differences: 1201 -> 7.9/pt, 1450->1500 = 571
     assert round(G(1201) - G(1200), 1) == 7.9
     assert round(G(1500) - G(1450)) == 571
+
+
+def test_stat_value_rises_at_every_point():
+    assert all(0 < G(x + 1) - G(x) < 20 for x in range(0, 2000))

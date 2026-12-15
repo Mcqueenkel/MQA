@@ -393,6 +393,13 @@ class BaseTrainingStrategy(ScenarioStrategy):
             return ""
         if min(planner._apt_grades(chara, pid)) < planner.FAN_RACE_MIN_GRADE:
             return "aptitude below B"
+        # Grandmasters sets these: Oguri Cap lost a scheduled Tenno Sho (Spring) (3200 m) 10 times out
+        # of 10 on 238-334 Stamina (2026-12-14/15): a lost race earns a parent nothing.
+        dist = int((planner.program.get(pid) or {}).get("distance") or 0)
+        need = next((v for upper, v in getattr(self, "STAMINA_PUSH_NEED", ()) if dist <= upper), 0)
+        stamina = int(chara.get("stamina") or 0)
+        if stamina and stamina < need:
+            return f"{dist} m needs {need} Stamina, has {stamina}"
         # The server's own history (load / race_end states) covers a resumed career, whose fresh
         # strategy has not seen the earlier races.
         for row in (((state or {}).get("data") or {}).get("race_history") or []):

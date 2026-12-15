@@ -97,7 +97,9 @@ def G(x):
             return total
         total += (min(x, hi) - lo) * rate
         lo = hi
-    k = min(x, 2000.0) - 1200
+    # max(): at 1151-1199 a negative k read the END of ABOVE_1200 (+10,600), so passing 1200 looked like
+    # a 10,000-point loss and the model steered every career's Speed away from it (2026-12-13..15).
+    k = max(0.0, min(x, 2000.0) - 1200)
     i = int(k)
     part = ABOVE_1200[i] + (k - i) * (ABOVE_1200[min(i + 1, 800)] - ABOVE_1200[i])
     return total + part + max(0.0, x - 2000) * 18.2
